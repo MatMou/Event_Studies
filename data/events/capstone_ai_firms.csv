@@ -1,0 +1,28 @@
+# Capstone sample: US-listed firms classified by their expected exposure to generative AI, using only
+# information available before 30 November 2022 (business descriptions in 10-K filings for fiscal 2021).
+# group: compute = AI hardware and cloud infrastructure; substitute = services whose output generative AI can
+# replace (homework help, freelance writing and coding, online courses, stock images); control = large
+# technology firms without a direct exposure of either kind. The classification is a judgement call; the
+# notebook reports results that drop each firm in turn.
+ticker,name,group,rationale
+NVDA,NVIDIA,compute,GPUs used to train and run large language models
+AMD,Advanced Micro Devices,compute,data-centre GPUs and CPUs
+MSFT,Microsoft,compute,Azure cloud and investor in OpenAI since 2019
+AMZN,Amazon,compute,AWS cloud infrastructure
+GOOGL,Alphabet,compute,Google Cloud and TPUs; also exposed to search substitution (see robustness)
+AVGO,Broadcom,compute,networking and custom accelerators for data centres
+MU,Micron Technology,compute,memory used in AI servers
+CHGG,Chegg,substitute,online homework help and writing assistance
+UPWK,Upwork,substitute,freelance marketplace for writing coding and design
+FVRR,Fiverr,substitute,freelance marketplace for writing coding and design
+COUR,Coursera,substitute,online courses and tutoring content
+GETY,Getty Images,substitute,stock photography licensing
+SSTK,Shutterstock,substitute,stock images and footage
+AAPL,Apple,control,consumer hardware
+CSCO,Cisco Systems,control,enterprise networking
+IBM,IBM,control,IT services and software
+INTC,Intel,control,client and server CPUs with little AI accelerator share in 2022
+QCOM,Qualcomm,control,mobile chips
+TXN,Texas Instruments,control,analog chips
+ORCL,Oracle,control,database software and cloud applications
+ACN,Accenture,control,consulting and IT services

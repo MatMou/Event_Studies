@@ -1,0 +1,230 @@
+#%% md
+# Session 13. Event studies in fixed income and credit markets
+
+Many events have their primary effect on interest rates and credit spreads: monetary policy decisions, sovereign rating changes, fiscal announcements, defaults. Bond markets differ from equity markets in ways that affect every step of an event study: the outcome is usually a change in a yield or spread rather than a return, the normal-return model depends on the term structure and on credit quality, prices of individual bonds are often stale, and the most important events move the whole market at once. This session adapts the toolkit to these features using public data from FRED.
+
+**Learning objectives.**
+
+1. Choose the outcome (yield change, spread change, bond return) and the counterfactual for a fixed-income event.
+2. Measure and test reactions of Treasury yields across maturities, using standardized changes and empirical null distributions.
+3. Study credit-spread reactions across rating classes, and use differences across classes as a comparison-group design.
+4. Use the variance of yield changes on announcement days to identify the effect of a recurring event.
+5. Recognize the specific problems of individual bond data (staleness, liquidity, matching).
+
+**Key readings.** {cite:t}`HandHolthausenLeftwich1992`; {cite:t}`HullPredescuWhite2004`; {cite:t}`BessembinderKahleMaxwellXu2009`; {cite:t}`RigobonSack2004`; {cite:t}`Kuttner2001`; {cite:t}`EllulJotikasthiraLundblad2011`.
+
+#%% code
+import sys, pathlib, warnings
+ROOT = next(p for p in [pathlib.Path.cwd(), *pathlib.Path.cwd().parents] if (p / "eventstudy").is_dir())
+sys.path.insert(0, str(ROOT))
+warnings.filterwarnings("ignore", category=FutureWarning)
+
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+from scipy import stats
+import eventstudy as es
+from eventstudy import data, timing, plotting
+
+plotting.set_style()
+pd.options.display.float_format = "{:.3f}".format
+
+#%% md
+## 1. Outcomes and counterfactuals in fixed income
+
+| Instrument | Natural outcome | Typical counterfactual |
+|---|---|---|
+| Government bond | change in yield, $\Delta y_t$ (basis points) | zero expected change, scaled by recent volatility; or a reference yield (Bund, Treasury) for another country's bonds |
+| Corporate bond | bond return, or change in spread over the Treasury of the same maturity | return of a portfolio of bonds matched on rating and maturity {cite:p}`BessembinderKahleMaxwellXu2009` |
+| Credit default swap | change in CDS spread | change in a CDS index of the same rating and region {cite:p}`HullPredescuWhite2004` |
+| Spread index | change in option-adjusted spread | zero expected change; or a less exposed rating class |
+
+Three remarks apply throughout.
+
+* **Changes, not levels.** Yields and spreads are highly persistent; their daily changes are close to serially uncorrelated and are the analogue of returns. A bond's return is approximately $-D \times \Delta y$, where $D$ is its modified duration, so yield changes and returns carry the same information.
+* **Expected changes are close to zero** at daily frequency. The main job of the counterfactual is to scale the observed change by its normal variability, which is strongly time-varying.
+* **Many fixed-income events are market-wide.** As in Session 10, the market model cannot measure the reaction of the market itself. Comparisons across maturities and across rating classes take its place.
+
+## 2. US sovereign downgrades and Treasury yields
+
+The United States lost its top rating three times: from S&P on 5 August 2011, from Fitch on 1 August 2023 and from Moody's on 16 May 2025. All three announcements came after the close of trading (`data/events/us_sovereign_downgrades.csv`). The outcomes are daily changes in constant-maturity Treasury yields from the Federal Reserve's H.15 release, distributed by FRED.
+
+#%% code
+dg = data.load_event_file("us_sovereign_downgrades")
+y = data.load_fred(["DGS3MO", "DGS2", "DGS10", "DGS30", "T10YIE", "DFII10"]).loc["2010":]
+dy = y.diff() * 100                                    # basis points
+cal = y["DGS10"].dropna().index                        # Treasury market calendar
+dg["event_date"] = timing.event_day(pd.to_datetime(dg["timestamp"]).dt.tz_localize("America/New_York"), cal)["event_date"].to_numpy()
+dg[["timestamp", "agency", "from_rating", "to_rating", "event_date"]]
+
+#%% md
+For each downgrade and maturity we compute the change on the event day and its standardized value, using the mean and standard deviation of daily changes over the 250 Treasury trading days that end 10 days before the event. We also report the share of those 250 days with a larger absolute change, an empirical p-value that makes no distributional assumption.
+
+#%% code
+labels = {"DGS3MO": "3-month", "DGS2": "2-year", "DGS10": "10-year", "DGS30": "30-year",
+          "T10YIE": "10-year breakeven", "DFII10": "10-year real (TIPS)"}
+rows = []
+for _, e in dg.iterrows():
+    p = cal.get_loc(e["event_date"])
+    est = cal[p - 260:p - 10]
+    for s, lab in labels.items():
+        x = dy.loc[e["event_date"], s]
+        h = dy.loc[est, s].dropna()
+        rows.append({"downgrade": f"{e['agency']} {e['event_date'].date()}", "series": lab, "change (bp)": x,
+                     "z": (x - h.mean()) / h.std(), "share of days with larger |change|": np.mean(np.abs(h) >= abs(x))})
+tab = pd.DataFrame(rows).pivot(index="series", columns="downgrade", values=["change (bp)", "z"])
+tab.reindex(list(labels.values())).round(2)
+
+#%% md
+None of the three downgrades produced the rise in yields that a naive reading of "lower creditworthiness" would predict.
+
+* **S&P, August 2011.** On Monday 8 August 2011 the ten- and thirty-year yields *fell* by 18 and 14 basis points, more than two and a half standard deviations, mostly through lower real yields; only the three-month bill yield rose. Investors bought Treasuries as stocks crashed during the euro-area debt crisis: the downgrade increased risk aversion, and Treasuries remained the safe asset despite being the asset downgraded.
+* **Fitch, August 2023.** Yield changes on 2 August 2023 were within the range of an ordinary day. The event day also brought the Treasury's quarterly refunding announcement, which raised auction sizes, and the payrolls report followed two days later: confounding news accumulates quickly, even within a two-day window.
+* **Moody's, May 2025.** Long-term yields rose by about 3 basis points on Monday 19 May 2025, an ordinary daily move, at a time when fiscal legislation was also in the news.
+
+With three events, each with its own confounders, the evidence is descriptive. It is consistent with the view that the downgrades told investors little they did not already know about US public finances (each agency had signalled the risk beforehand, with a negative outlook or a rating watch), and with Treasuries' role as a safe asset.
+
+#%% code
+fig, axes = plt.subplots(1, 3, figsize=(12, 3.4), sharey=True)
+for ax, (_, e) in zip(axes, dg.iterrows()):
+    p = cal.get_loc(e["event_date"])
+    w = cal[p - 5:p + 6]
+    for s, c in zip(["DGS2", "DGS10", "DGS30"], [plotting.BLUE, plotting.ORANGE, plotting.GREEN]):
+        path = (y.loc[w, s] - y.loc[cal[p - 1], s]) * 100
+        ax.plot(range(-5, 6), path.values, marker="o", ms=3, color=c, label=labels[s])
+    ax.axvline(0, color="0.3", ls="--", lw=1); ax.axhline(0, color="0.5", lw=0.8)
+    ax.set(title=f"{e['agency']}, {e['event_date'].date()}", xlabel="Treasury trading days")
+axes[0].set_ylabel("change since day -1 (bp)"); axes[0].legend(fontsize=8)
+fig.tight_layout(); plt.show()
+
+#%% md
+## 3. Credit spreads around the April 2025 tariff announcement
+
+ICE BofA option-adjusted spread (OAS) indices measure the yield spread of US corporate bonds over Treasuries, adjusted for embedded options, by rating class. FRED distributes only the last three years of these series under ICE's licence, so the available sample starts in December 2023. We study the tariff announcement of 2 April 2025 (after the close; event day 3 April).
+
+#%% code
+oas_ids = {"BAMLC0A1CAAA": "AAA", "BAMLC0A4CBBB": "BBB", "BAMLC0A0CM": "Investment grade", "BAMLH0A1HYBB": "BB",
+           "BAMLH0A0HYM2": "High yield", "BAMLH0A3HYC": "CCC and below"}
+oas = data.load_fred(list(oas_ids)).rename(columns=oas_ids).dropna(how="all")
+doas = oas.diff() * 100                                           # basis points
+cal_o = oas.dropna().index
+d0 = pd.Timestamp("2025-04-03")
+p0 = cal_o.get_loc(d0)
+est = cal_o[p0 - 260 if p0 >= 260 else 0:p0 - 10]
+rows = []
+for col in oas.columns:
+    h = doas.loc[est, col].dropna()
+    for k in range(0, 5):
+        dd = cal_o[p0 + k]
+        rows.append({"rating": col, "day": f"{k} ({dd.strftime('%a %d %b')})", "change (bp)": doas.loc[dd, col],
+                     "z": (doas.loc[dd, col] - h.mean()) / h.std()})
+cs_tab = pd.DataFrame(rows)
+print(f"estimation window for volatility: {est[0].date()} to {est[-1].date()} ({len(est)} days)")
+cs_tab.pivot(index="rating", columns="day", values="change (bp)").reindex(list(oas_ids.values())).round(1)
+
+#%% code
+cum = (oas.loc[cal_o[p0 - 1]:cal_o[p0 + 4]] - oas.loc[cal_o[p0 - 1]]) * 100
+fig, ax = plt.subplots(figsize=(9, 3.8))
+for col, c in zip(oas.columns, plotting.PALETTE):
+    ax.plot(range(-1, 5), cum[col].values, marker="o", ms=3, label=col, color=c)
+ax.axvline(0, color="0.3", ls="--", lw=1)
+ax.set(title="Cumulative change in option-adjusted spreads from 2 April 2025", xlabel="trading days relative to 3 April 2025",
+       ylabel="bp")
+ax.legend(fontsize=8, ncol=2); plt.show()
+
+#%% md
+Spreads widened sharply on the first session and kept widening for three sessions, until the pause of the reciprocal tariffs on 9 April (day 4) reversed part of the move. The widening is steeply increasing in credit risk: on the first session, about 6 basis points for AAA bonds, 10 for investment grade as a whole, about 60 for high yield and over 90 for bonds rated CCC and below. The rating gradient is what structural models of credit risk predict for a shock that lowers expected cash flows and raises risk premia: the lower the distance to default, the larger the effect on spreads.
+
+**A comparison-group design across ratings.** Because every class reacts to the same macroeconomic news, the *difference* between high-yield and investment-grade spread changes removes the part of the reaction common to all corporate credit, in the spirit of Session 12. We test it against its own pre-event distribution. The difference widened by about 49 basis points on the first session and 95 over three sessions, larger than any one- or three-day change in the preceding year.
+
+#%% code
+diff = doas["High yield"] - doas["Investment grade"]
+h = diff.loc[est].dropna()
+for a, b in [(0, 0), (0, 2), (0, 4)]:
+    x = diff.loc[cal_o[p0 + a]:cal_o[p0 + b]].sum()
+    se = np.sqrt(b - a + 1) * h.std()
+    print(f"HY minus IG, days [{a}, {b}]: {x:6.1f} bp, z = {x / se:5.2f}, share of pre-event {b - a + 1}-day sums with larger |value|: "
+          f"{np.mean(np.abs(h.rolling(b - a + 1).sum().dropna()) >= abs(x)):.3f}")
+
+#%% md
+## 4. Identification through heteroskedasticity: FOMC days
+
+For recurring events such as monetary policy announcements, the size of the "surprise" is not observed in public data without licensed futures prices, and the change in yields on announcement days mixes policy news with everything else. {cite:t}`RigobonSack2004` show that the effect of policy can be identified from the *increase in variance* on announcement days: if announcement days differ from other days only in the variance of policy shocks, the difference between the covariance matrices of asset price changes on the two kinds of days isolates the response to policy. The first step of their argument is simply that announcement days are more volatile. We check it across maturities.
+
+#%% code
+fomc = data.load_event_file("fomc_announcements")
+fdays = set(timing.event_day(pd.to_datetime(fomc["timestamp"]).dt.tz_localize("America/New_York"), cal)["event_date"].dropna())
+sub = dy.loc["2015":"2026", ["DGS3MO", "DGS2", "DGS10", "DGS30"]].dropna()
+is_f = sub.index.isin(fdays)
+rows = []
+for s in sub.columns:
+    v1, v0 = sub.loc[is_f, s].var(), sub.loc[~is_f, s].var()
+    F = v1 / v0
+    rows.append({"maturity": labels[s], "sd on FOMC days (bp)": np.sqrt(v1), "sd on other days (bp)": np.sqrt(v0),
+                 "variance ratio": F, "p-value (F test)": stats.f.sf(F, is_f.sum() - 1, (~is_f).sum() - 1),
+                 "Levene p-value": stats.levene(sub.loc[is_f, s], sub.loc[~is_f, s]).pvalue})
+print(f"FOMC days: {is_f.sum()}, other days: {(~is_f).sum()}")
+pd.DataFrame(rows).set_index("maturity").round(3)
+
+#%% md
+The variance ratio is highest at the two-year maturity, the part of the curve most sensitive to the expected path of the policy rate over the next few years. The F test assumes normality, which daily yield changes violate; the Levene test, based on absolute deviations, is more robust and is reported alongside it. The covariance-based estimator of {cite:t}`RigobonSack2004` builds on exactly this difference: the excess variance of the two-year yield on FOMC days is the variance of the policy shock, and the excess covariance between the two-year yield and another asset identifies that asset's response.
+
+## 5. Individual bonds: practical problems
+
+Index data avoid the hardest problems of fixed-income event studies, which arise with individual bonds.
+
+* **Staleness.** Many corporate bonds do not trade every day. Prices from dealer quotes or matrix pricing can be stale or interpolated, so reactions appear late or not at all. Use transaction data (TRACE in the US) and require trades close to the event, or use CDS spreads, which are quoted daily for liquid names {cite:p}`BessembinderKahleMaxwellXu2009,HullPredescuWhite2004`.
+* **Bid-ask bounce.** Alternating trades at bid and ask create negative autocorrelation in returns computed from transaction prices; use trade-size filters and daily volume-weighted prices.
+* **Matching.** Bond returns depend on duration and credit quality. The abnormal return of a bond is best measured against a portfolio of bonds with the same rating and maturity.
+* **Regulatory thresholds.** Downgrades from investment grade to high yield force some institutions to sell, so the reaction of a "fallen angel" mixes information with price pressure {cite:p}`EllulJotikasthiraLundblad2011`.
+* **Asymmetric reactions.** Downgrades move bond and stock prices more than upgrades, partly because agencies are slow to downgrade and firms disclose good news more readily {cite:p}`HandHolthausenLeftwich1992`.
+
+## 6. Summary
+
+* Use changes in yields and spreads as outcomes; scale them by their recent volatility or compare them with an empirical null.
+* For market-wide fixed-income events, use comparisons across maturities and rating classes instead of a market model.
+* Recurring events can be identified through the additional variance they create.
+* With individual bonds, the data problems (staleness, liquidity, matching) dominate the econometric ones.
+
+## Exercises
+
+:::{exercise} Real and nominal yields
+:label: ex-13-1
+Decompose the change in the ten-year nominal yield on each downgrade day into the change in the real (TIPS) yield and the change in breakeven inflation. Which component drove the movement in 2011?
+:::
+
+:::{solution} ex-13-1
+:class: dropdown
+```python
+for d in dg["event_date"]:
+    print(d.date(), dy.loc[d, ["DGS10", "DFII10", "T10YIE"]].round(1).to_dict())
+```
+By construction the nominal yield is approximately the real yield plus breakeven inflation. A fall driven by real yields signals a flight to safety and lower expected real rates; a fall driven by breakevens signals lower expected inflation, consistent with a weaker economic outlook.
+:::
+
+:::{exercise} Fixed-income response to the tariff announcement
+:label: ex-13-2
+Repeat the analysis of Section 2 (standardized yield changes across maturities) for 3 April 2025. Combine it with the credit-spread results: what does the joint behaviour of Treasury yields and spreads say about how investors interpreted the announcement?
+:::
+
+:::{solution} ex-13-2
+:class: dropdown
+Compute the changes in the 3-month, 2-year, 10-year and 30-year yields on 3 April 2025 and standardize them as in Section 2. Falling Treasury yields together with widening credit spreads indicate a flight to quality and expectations of weaker growth and easier monetary policy; rising Treasury yields with wider spreads would instead indicate concerns about inflation or about the safe-asset status of Treasuries.
+:::
+
+:::{exercise} Rigobon-Sack
+:label: ex-13-3
+Using FOMC days and the days immediately preceding them as the non-announcement sample, estimate the response of the ten-year yield to a one-basis-point policy shock measured by the two-year yield: $\hat\beta = (\operatorname{Cov}_F - \operatorname{Cov}_N)/(\operatorname{Var}_F - \operatorname{Var}_N)$, where $F$ and $N$ denote announcement and non-announcement days. Compare it with the OLS slope of the ten-year on the two-year change on FOMC days only.
+:::
+
+:::{solution} ex-13-3
+:class: dropdown
+```python
+pre_days = [cal[cal.get_loc(d) - 1] for d in fdays if cal.get_loc(d) > 0]
+F_ = dy.loc[sorted(fdays)].dropna(subset=["DGS2", "DGS10"])
+N_ = dy.loc[pre_days].dropna(subset=["DGS2", "DGS10"])
+cF, cN = F_[["DGS2", "DGS10"]].cov(), N_[["DGS2", "DGS10"]].cov()
+print((cF.loc["DGS2", "DGS10"] - cN.loc["DGS2", "DGS10"]) / (cF.loc["DGS2", "DGS2"] - cN.loc["DGS2", "DGS2"]))
+```
+OLS on announcement days is biased because the two-year yield also responds to non-policy news that moves the ten-year yield; the heteroskedasticity-based estimator removes that bias under the assumption that only the variance of policy shocks differs between the two samples.
+:::

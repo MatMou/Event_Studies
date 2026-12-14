@@ -1,0 +1,301 @@
+#%% md
+# Session 2. Normal-return models and estimation design
+
+The abnormal return is only as good as the model that predicts the normal return. This session presents the models used in practice, compares them on almost 4,000 earnings announcements, and examines the design choices that determine how well a model is estimated: the length of the estimation window, the measurement of the market return, diagnostic checks, and corrections for non-synchronous trading.
+
+**Learning objectives.**
+
+1. Write down the constant-mean, market-adjusted, market, CAPM and multi-factor models, and state what each assumes.
+2. Explain why, for short windows, the choice among reasonable models changes abnormal returns very little, and when it does matter.
+3. Choose the length of the estimation window by weighing precision against parameter stability.
+4. Diagnose a fitted model with tests for autocorrelation, heteroskedasticity and parameter stability.
+5. Recognize non-synchronous trading and correct betas with the estimators of Scholes and Williams and of Dimson.
+
+**Key readings.** {cite:t}`BrownWarner1980,BrownWarner1985`; {cite:t}`MacKinlay1997`, section 4; {cite:t}`FamaFrench1993,FamaFrench2015`; {cite:t}`Carhart1997`; {cite:t}`ScholesWilliams1977`; {cite:t}`Dimson1979`.
+
+#%% code
+import sys, pathlib, warnings
+ROOT = next(p for p in [pathlib.Path.cwd(), *pathlib.Path.cwd().parents] if (p / "eventstudy").is_dir())
+sys.path.insert(0, str(ROOT))
+warnings.filterwarnings("ignore", category=FutureWarning)
+
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import statsmodels.api as sm
+from scipy import stats
+import eventstudy as es
+from eventstudy import data, samples, plotting, inference as inf
+
+plotting.set_style()
+pd.options.display.float_format = "{:.4f}".format
+
+#%% md
+## 1. A taxonomy of normal-return models
+
+Let $R_{it}$ be the return of security $i$, $R_{ft}$ the risk-free rate and $R_{mt}$ the return of the market portfolio. {cite:t}`MacKinlay1997` distinguishes *statistical* models, which describe the joint distribution of returns without economic restrictions, from *economic* models, which impose the restrictions of an asset-pricing theory.
+
+| Model | Normal return | Parameters | Comment |
+|---|---|---|---|
+| Constant mean | $\mu_i$ | 1 | ignores market-wide movements |
+| Market adjusted | $R_{mt}$ | 0 | imposes $\alpha_i = 0, \beta_i = 1$; needs no estimation window |
+| Market model | $\alpha_i + \beta_i R_{mt}$ | 2 | the default in short-horizon studies |
+| CAPM | $R_{ft} + \beta_i(R_{mt} - R_{ft})$ | 1 (plus intercept if tested) | economic restriction $\alpha_i = 0$ on excess returns |
+| Fama-French three factors | $R_{ft} + \alpha_i + \beta_i \text{MKT}_t + s_i \text{SMB}_t + h_i \text{HML}_t$ | 4 | size and value factors {cite:p}`FamaFrench1993` |
+| Carhart four factors | three factors $+\; w_i \text{MOM}_t$ | 5 | adds momentum {cite:p}`Carhart1997` |
+| Fama-French five factors | three factors $+\; r_i \text{RMW}_t + c_i \text{CMA}_t$ | 6 | adds profitability and investment {cite:p}`FamaFrench2015` |
+
+The models that include factors are estimated on **excess returns** $R_{it} - R_{ft}$; the abnormal return is the prediction error of that regression. The intercept is kept in every regression: imposing $\alpha_i = 0$ when it is not zero in the estimation window biases every abnormal return by the same amount.
+
+Two facts guide the choice. First, the variance of the abnormal return equals the residual variance of the model plus estimation error. A model that explains more of the variation of returns therefore produces more precise abnormal returns, *provided* the extra factors are estimated precisely enough. Second, over a short window the expected return is a tiny part of the realized return: a daily expected return of 0.04% is small next to a daily residual standard deviation of 1.5%. Different models disagree mainly on the parts of returns that co-move with factors, and those parts average out across events that occur on different days {cite:p}`BrownWarner1985`.
+
+## 2. The sample
+
+We use the course's main sample: quarterly earnings announcements by the S&P 100 firms from 2016 to 2025, assembled by `samples.earnings_sample` (Session 3 describes its construction in detail). Event day zero comes from the time stamp of each release.
+
+#%% code
+ev, screen = samples.earnings_sample("2016-01-01", "2025-12-31")
+ff = data.load_ff_factors()
+R = data.load_returns(ev["ticker"].unique())
+print(f"{len(ev)} announcements by {ev['ticker'].nunique()} firms; factors available until {ff.index.max().date()}")
+
+#%% md
+## 3. Comparing the models
+
+We estimate every model on the same estimation window $[-260, -11]$ for every announcement and compare (i) the fit in the estimation window, (ii) the abnormal returns over the two-day window $[0, +1]$, and (iii) the resulting test statistic. For the market model and the market-adjusted model, the market return is the CRSP value-weighted total return.
+
+#%% code
+model_names = ["constant_mean", "market_adjusted", "market", "capm", "ff3", "carhart", "ff5"]
+results = {m: es.run_event_study(ev, R, ff, model=m, estimation_window=(-260, -11), event_window=(-10, 10))
+           for m in model_names}
+
+# keep the events retained by every model, so that all comparisons use the same sample
+common = set.intersection(*[set(zip(r["events"]["ticker"], r["events"]["event_date"])) for r in results.values()])
+for m, r in results.items():
+    keys = list(zip(r["events"]["ticker"], r["events"]["event_date"]))
+    results[m] = es.subset(r, [k in common for k in keys])
+print("events retained by all models:", len(common))
+
+#%% code
+cars = pd.DataFrame({m: es.car(r, (0, 1))["car"].to_numpy() for m, r in results.items()})
+summary = []
+for m, r in results.items():
+    resid_var = np.nanvar(r["est_resid"], axis=1, ddof=1)
+    summary.append({
+        "model": m,
+        "median sigma (%)": 100 * np.median(r["sigma"]),
+        "mean CAR[0,1] (%)": 100 * cars[m].mean(),
+        "sd CAR[0,1] (%)": 100 * cars[m].std(),
+        "corr. with market model": np.corrcoef(cars[m], cars["market"])[0, 1],
+        "BMP t": inf.bmp(r, (0, 1))["statistic"],
+    })
+pd.DataFrame(summary).set_index("model")
+
+#%% md
+Three patterns are typical of short-horizon studies of large firms.
+
+* **Removing the market matters; adding more factors matters little.** The constant-mean model leaves market-wide movements in the abnormal return, which inflates the residual standard deviation and the dispersion of CARs. Once the market is removed, the CARs of the market model, the CAPM and the factor models are almost perfectly correlated.
+* **The average reaction barely moves.** Across the models that remove the market, mean CARs differ by a few basis points, less than the standard error of the mean (the standard deviation of about 5.9% divided by $\sqrt{3836}$, roughly 9 basis points).
+* **The market-adjusted model is a reasonable fallback, with a caveat.** It needs no estimation window, which makes it useful for newly listed firms. Imposing $\beta_i = 1$ is not innocuous, however: the median beta in this sample is below one, so on days when the market rises the market-adjusted model attributes too much to the market. Its mean CAR and BMP statistic therefore differ from those of the market model more than those of any factor model do.
+
+The next figure compares the distributions of the residual standard deviation, which is the main determinant of the precision of a single abnormal return.
+
+#%% code
+fig, axes = plt.subplots(1, 2, figsize=(11, 4))
+ax = axes[0]
+for m, c in zip(["constant_mean", "market", "ff5"], [plotting.ORANGE, plotting.BLUE, plotting.GREEN]):
+    ax.hist(results[m]["sigma"] * 100, bins=60, histtype="step", lw=1.6, color=c, label=m, density=True)
+ax.set(title="A. Residual sd in the estimation window", xlabel="sigma (% per day)", ylabel="density")
+ax.legend()
+ax = axes[1]
+ax.scatter(cars["market"] * 100, cars["ff5"] * 100, s=4, alpha=0.4, color=plotting.BLUE)
+lim = np.nanpercentile(np.abs(cars["market"] * 100), 99.5)
+ax.plot([-lim, lim], [-lim, lim], color="0.4", lw=1)
+ax.set(xlim=(-lim, lim), ylim=(-lim, lim), title="B. CAR[0,1]: five-factor vs market model",
+       xlabel="market model (%)", ylabel="Fama-French five factors (%)")
+fig.tight_layout()
+plt.show()
+
+#%% md
+### When does the model matter?
+
+The model matters when the factor realizations during the event window are large *and* shared by many events, so that they do not average out. Two situations produce this: events that cluster in calendar time (Sessions 4 and 6) and long windows (Session 8). To see the first, we group the announcements by calendar month and compute, for each month, the difference between the mean CAR of the five-factor model and that of the market model.
+
+#%% code
+diff = pd.DataFrame({"month": pd.to_datetime(results["market"]["events"]["event_date"]).dt.to_period("M"),
+                     "d": (cars["ff5"] - cars["market"]) * 100})
+by_month = diff.groupby("month")["d"].agg(["mean", "count"])
+print("Mean CAR difference (FF5 minus market model), basis points")
+print(f"  across all events: {100 * diff['d'].mean():.2f}")
+print(f"  across months, 5th and 95th percentiles: {100 * by_month['mean'].quantile(0.05):.1f} and {100 * by_month['mean'].quantile(0.95):.1f}")
+
+#%% md
+Averaged over the whole sample the two models agree to within a basis point or so, but the average for a single month can differ by tens of basis points. A study whose events fall in one month, for example the reaction to one regulatory announcement, inherits whatever factor movements happened that month, and its conclusions can depend on the model.
+
+## 4. Measuring the market return
+
+The market return in the market model must include dividends if the stock return does. Adjusted prices from data vendors are total-return series, whereas the S&P 500 index quoted in the news (`^GSPC`) is a price index. Over one day the difference is negligible; over a year it equals the dividend yield of the index.
+
+#%% code
+px = data.load_prices(["^GSPC", "^SP500TR"]).dropna()
+yearly = px.resample("YE").last().pct_change().dropna()
+yearly["difference (pp)"] = 100 * (yearly["^SP500TR"] - yearly["^GSPC"])
+yearly.loc["2016":"2025", ["difference (pp)"]].T
+
+#%% md
+A market-adjusted abnormal return computed against the price index is biased upward by roughly the index's dividend yield per year. In short-window studies the intercept of the market model absorbs most of the mismatch; in the long-horizon studies of Session 8 it does not.
+
+## 5. Designing the estimation window
+
+A longer estimation window gives more precise estimates of $\alpha_i$ and $\beta_i$, but only if the parameters are constant. Betas drift as firms change leverage, business mix and size. We re-estimate the market model with windows of 60, 120, 250 and 500 days ending at $\tau = -11$, and report the average residual variance in the event window (which contains no event effect on days $-10$ to $-2$) as an out-of-sample measure of fit.
+
+#%% code
+rows = []
+for L in [60, 120, 250, 500]:
+    r = es.run_event_study(ev, R, ff, "market", (-10 - L, -11), (-10, 10), min_estimation_obs=int(0.9 * L))
+    pre = r["ar"][:, :9]                       # tau = -10 ... -2, before the announcement
+    c = es.car(r, (0, 1))
+    rows.append({"L": L, "events": len(c),
+                 "median beta": r["events"]["beta"].median(),
+                 "mean in-sample sigma (%)": 100 * r["sigma"].mean(),
+                 "out-of-sample RMSE, tau -10..-2 (%)": 100 * np.sqrt(np.nanmean(pre ** 2)),
+                 "share of Var(CAR[0,1]) from estimation error": np.mean(1 - 2 * r["sigma"] ** 2 / c["var_car"])})
+pd.DataFrame(rows).set_index("L")
+
+#%% md
+The out-of-sample error is the criterion that matters, because abnormal returns are out-of-sample prediction errors. Very short windows lose precision; very long windows gain little, and can lose if betas move. A window of about one year is a reasonable default for daily data, which is why 250 days is the convention. Whatever the choice, it must be made before looking at event-window returns.
+
+**Excluding contaminated days.** If the estimation window contains other events of the same firm (for example the previous earnings announcement), their abnormal returns inflate $\hat\sigma_i$ and can distort $\hat\beta_i$. A simple remedy is to drop the days around earlier events from the estimation sample. The argument `exclude` of `run_event_study` takes a list of security-days that are removed from estimation windows but kept in event windows. Exercise 2.2 asks you to measure the effect.
+
+## 6. Diagnostics
+
+Before trusting the abnormal returns of a single security, check the fitted model. We use Apple's market model for the December 2023 quarter (Session 1).
+
+#%% code
+apple = ev[(ev["ticker"] == "AAPL") & (ev["event_date"] == "2024-02-02")]
+cal = ff.index
+p = cal.get_loc(apple["event_date"].iloc[0])
+est = pd.concat([R["AAPL"], ff["mkt"]], axis=1).iloc[p - 260:p - 10].dropna()
+fit = sm.OLS(est["AAPL"], sm.add_constant(est["mkt"])).fit()
+
+from statsmodels.stats.diagnostic import acorr_ljungbox, het_breuschpagan, breaks_cusumolsresid
+lb = acorr_ljungbox(fit.resid, lags=[1, 5, 10])
+bp = het_breuschpagan(fit.resid, fit.model.exog)
+half = len(est) // 2
+ssr_p = fit.ssr
+ssr_1 = sm.OLS(est["AAPL"].iloc[:half], sm.add_constant(est["mkt"].iloc[:half])).fit().ssr
+ssr_2 = sm.OLS(est["AAPL"].iloc[half:], sm.add_constant(est["mkt"].iloc[half:])).fit().ssr
+k = 2
+F = ((ssr_p - ssr_1 - ssr_2) / k) / ((ssr_1 + ssr_2) / (len(est) - 2 * k))
+cusum_stat, cusum_p, _ = breaks_cusumolsresid(fit.resid, ddof=2)
+
+diag = pd.DataFrame({
+    "statistic": [lb["lb_stat"].iloc[0], lb["lb_stat"].iloc[2], bp[0], F, cusum_stat],
+    "p-value": [lb["lb_pvalue"].iloc[0], lb["lb_pvalue"].iloc[2], bp[1], stats.f.sf(F, k, len(est) - 2 * k), cusum_p],
+}, index=["Ljung-Box, 1 lag", "Ljung-Box, 10 lags", "Breusch-Pagan", "Chow, break at midpoint", "CUSUM of OLS residuals"])
+diag
+
+#%% md
+The tests address different threats.
+
+* **Ljung-Box** {cite:p}`LjungBox1978`: autocorrelated residuals suggest stale prices or an omitted factor. They also make the variance of a multi-day CAR differ from the sum of daily variances.
+* **Breusch-Pagan** {cite:p}`BreuschPagan1979`: heteroskedasticity related to the market return. It does not bias abnormal returns, but it affects the precision of tests based on $\hat\sigma_i$.
+* **Chow** {cite:p}`Chow1960` and **CUSUM** {cite:p}`BrownDurbinEvans1975`: parameter instability. The Chow test needs a candidate break date; the CUSUM test does not.
+
+A rolling estimate of beta gives a visual check of stability.
+
+#%% code
+both = pd.concat([R["AAPL"], ff["mkt"]], axis=1).dropna().loc["2019":"2024-01"]
+roll_cov = both["AAPL"].rolling(120).cov(both["mkt"])
+roll_beta = roll_cov / both["mkt"].rolling(120).var()
+fig, ax = plt.subplots(figsize=(10, 3.6))
+ax.plot(roll_beta, color=plotting.BLUE, lw=1.2, label="120-day rolling beta")
+ax.axhline(fit.params["mkt"], color=plotting.ORANGE, ls="--", label=f"estimation-window beta = {fit.params['mkt']:.2f}")
+ax.axvspan(est.index[0], est.index[-1], color="0.85", alpha=0.6, label="estimation window")
+ax.set(title="Apple: market beta over time", ylabel="beta")
+ax.legend(loc="upper left")
+plt.show()
+
+#%% md
+## 7. Non-synchronous trading
+
+When a security's price is recorded at a different time from the market index, part of its co-movement with the market appears with a lag. The classic case is thin trading, where the last trade of an illiquid stock occurred hours before the close {cite:p}`ScholesWilliams1977,Dimson1979`. A clean illustration with real data is an index that closes at a different time. The Nikkei 225 closes at 15:00 in Tokyo, before New York opens: US news of day $t$ reaches Japanese prices on day $t+1$.
+
+{cite:t}`ScholesWilliams1977` estimate
+$$
+\hat\beta^{SW} = \frac{\hat\beta^{-1} + \hat\beta^{0} + \hat\beta^{+1}}{1 + 2\hat\rho_m},
+$$
+where $\hat\beta^{k}$ is the slope from regressing $R_{it}$ on $R_{m,t+k}$ alone and $\hat\rho_m$ is the first-order autocorrelation of the market return. {cite:t}`Dimson1979` regresses $R_{it}$ on $R_{m,t-1}$, $R_{mt}$ and $R_{m,t+1}$ jointly and sums the coefficients.
+
+#%% code
+idx = data.load_returns(["^N225", "^GDAXI"])
+us = ff["mkt"]
+rows = []
+for name in ["^N225", "^GDAXI"]:
+    # align on dates when both markets traded; the date is each market's local trading date
+    pair = pd.concat([idx[name], us], axis=1, join="inner").dropna().loc["2016":"2025"]
+    r, m = pair[name].to_numpy(), pair["mkt"].to_numpy()
+    ols = sm.OLS(r, sm.add_constant(m)).fit().params[1]
+    lagged = sm.OLS(r[1:], sm.add_constant(m[:-1])).fit().params[1]
+    rows.append({"index": name, "OLS beta": ols, "slope on previous US day": lagged,
+                 "Scholes-Williams": es.models.scholes_williams_beta(r, m),
+                 "Dimson (1 lead and lag)": es.models.dimson_beta(r, m, 1)})
+pd.DataFrame(rows).set_index("index")
+
+#%% md
+For the Nikkei, a large part of the co-movement with the US market shows up on the next Tokyo session, and the contemporaneous OLS beta understates the true exposure. The DAX, which overlaps with New York for part of the day, shows a smaller lag. The same mechanism applies to thinly traded stocks and, in Session 10, to events in markets in different time zones.
+
+## 8. Recommendations
+
+1. Use the market model with a total-return market index as the default for short windows; report a multi-factor model as a robustness check.
+2. Use about 250 trading days for the estimation window, ending well before the event window, and fix these choices in advance.
+3. Drop other events of the same firm from the estimation window when they are frequent.
+4. Inspect the residuals of individual models when the sample is small; with large samples, report the distribution of $\hat\beta_i$ and $\hat\sigma_i$.
+5. Use Scholes-Williams or Dimson betas, or trade-to-trade returns, when securities trade infrequently or at a different time from the index.
+6. Expect the model to matter when events cluster in calendar time or when windows are long.
+
+## Exercises
+
+:::{exercise} Financials and the five-factor model
+:label: ex-2-1
+Repeat the comparison of Section 3 for the events of firms in the Financials sector only. Does the five-factor model reduce the median residual standard deviation more than for the full sample? Why might it?
+:::
+
+:::{solution} ex-2-1
+:class: dropdown
+```python
+fin = results["market"]["events"]["sector"].eq("Financials").to_numpy()
+for m in ["market", "ff3", "ff5"]:
+    print(m, 100 * np.median(results[m]["sigma"][fin]))
+```
+Bank and insurance stocks load on the value factor (HML) and, for banks, on factors related to interest rates and profitability. Factors that are correlated with these exposures absorb more residual variance than for the average S&P 100 firm. The reduction remains modest relative to the reduction obtained by removing the market.
+:::
+
+:::{exercise} Contaminated estimation windows
+:label: ex-2-2
+Each firm announces earnings every quarter, so a 250-day estimation window contains about four earlier announcements. Set the returns on days $-1$, $0$ and $+1$ of each earlier announcement to missing in a copy of `R`, re-run the market model and compare the median $\hat\sigma_i$ and the BMP statistic for $[0, +1]$ with the original results.
+:::
+
+:::{solution} ex-2-2
+:class: dropdown
+```python
+pos = pd.Series(np.arange(len(ff.index)), index=ff.index)
+days = [(t, ff.index[pos[d] + k]) for t, d in zip(ev["ticker"], ev["event_date"])
+        if d in pos.index for k in (-1, 0, 1)]
+excl = pd.DataFrame(days, columns=["ticker", "date"])
+r_clean = es.run_event_study(ev, R, ff, "market", exclude=excl, min_estimation_obs=190)
+print("median sigma (%):", 100 * np.median(results["market"]["sigma"]), 100 * np.median(r_clean["sigma"]))
+print("BMP t:", inf.bmp(results["market"], (0, 1))["statistic"], inf.bmp(r_clean, (0, 1))["statistic"])
+```
+Removing the three days around each earlier announcement (about twelve days per estimation window) lowers $\hat\sigma_i$, because announcement days are among the most volatile days of the year, and raises standardized statistics accordingly. The event windows are unaffected because `exclude` only applies to estimation windows.
+:::
+
+:::{exercise} A thinly traded security
+:label: ex-2-3
+Download the daily returns of a small, thinly traded stock or closed-end fund of your choice with `data.load_returns`, and compare its OLS, Scholes-Williams and Dimson betas over 2023 to 2025. Count the days with zero return. How are the two facts related?
+:::
+
+:::{solution} ex-2-3
+:class: dropdown
+Days with a zero return are typically days without trades. On those days the stock does not react to the market; the reaction appears on the next day with a trade. The OLS beta is biased toward zero, and the lagged slope is positive. The Dimson and Scholes-Williams betas, which add the lagged response, are larger and closer to the true exposure.
+:::

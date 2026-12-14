@@ -1,0 +1,204 @@
+#%% md
+# Session 11. Anticipation, confounding events and selection
+
+The abnormal return measures the *news* in an announcement: the difference between what the market learns and what it already expected. Three situations break the link between that number and the effect a researcher wants to measure. If the event was **anticipated**, part of the reaction happened earlier. If other news arrived at the same time, the reaction is **confounded**. And if firms **choose** whether and when to announce, the announcement reveals information about the firm as well as about the event. This session treats each in turn, with real data where possible and with a simulation where the point is conceptual.
+
+**Learning objectives.**
+
+1. Test for leakage and anticipation in the pre-event window.
+2. Screen event windows for confounding news and assess its effect.
+3. Explain why voluntary events convey information about the firm, and why that biases cross-sectional regressions.
+4. Estimate a conditional event-study model with an inverse Mills ratio and interpret it.
+
+**Key readings.** {cite:t}`McWilliamsSiegel1997`; {cite:t}`Acharya1988`; {cite:t}`Prabhala1997`; {cite:t}`LiPrabhala2007`; {cite:t}`Heckman1979`; {cite:t}`Thompson1985`.
+
+#%% code
+import sys, pathlib, warnings
+ROOT = next(p for p in [pathlib.Path.cwd(), *pathlib.Path.cwd().parents] if (p / "eventstudy").is_dir())
+sys.path.insert(0, str(ROOT))
+warnings.filterwarnings("ignore", category=FutureWarning)
+
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import statsmodels.api as sm
+import statsmodels.formula.api as smf
+from scipy import stats
+import eventstudy as es
+from eventstudy import data, samples, timing, plotting, inference as inf
+
+plotting.set_style()
+pd.options.display.float_format = "{:.4f}".format
+
+ev, _ = samples.earnings_sample("2016-01-01", "2025-12-31")
+ff = data.load_ff_factors()
+R = data.load_returns(ev["ticker"].unique())
+res = es.run_event_study(ev, R, ff, "market", (-270, -21), (-20, 20))   # estimation window ends before tau = -20
+
+#%% md
+## 1. Anticipation and leakage
+
+If information reaches some investors before the announcement, prices move before $\tau = 0$ in the direction of the news, and the announcement-day return understates the total effect. Earnings releases are scheduled, and the market forms expectations about them, but the *content* is supposed to be private until the release. A direct test of leakage is whether the pre-announcement return predicts the surprise.
+
+#%% code
+d = es.car(res, (0, 1)).rename(columns={"car": "car_01"})[["ticker", "event_date", "car_01"]]
+d["car_pre"] = es.car(res, (-10, -2))["car"]
+d["car_m1"] = es.car(res, (-1, -1))["car"]
+d = d.join(res["events"][["sue", "timing"]])
+d["quarter"] = pd.to_datetime(d["event_date"]).dt.to_period("Q")
+d["sue_rank"] = d.groupby("quarter")["sue"].rank(pct=True)
+cl = {"groups": np.column_stack([pd.to_datetime(d["event_date"]).factorize()[0], d["ticker"].factorize()[0]])}
+fits = {w: smf.ols(f"I(100 * {w}) ~ sue_rank", d).fit(cov_type="cluster", cov_kwds=cl) for w in ["car_pre", "car_m1", "car_01"]}
+pd.DataFrame({w: {"slope on SUE percentile (pp)": m.params["sue_rank"], "t": m.tvalues["sue_rank"], "R2": m.rsquared}
+              for w, m in fits.items()}).T.rename(index={"car_pre": "CAR[-10,-2]", "car_m1": "AR[-1]", "car_01": "CAR[0,+1]"})
+
+#%% md
+The announcement return is strongly related to the surprise, as Session 7 showed. The question here is the first two rows. A positive slope for $CAR[-10, -2]$ or $AR_{-1}$ means that prices drifted in the direction of the news before its release.
+
+The slope for $CAR[-10, -2]$ is positive and significant (about 0.8 percentage points, $t \approx 2.9$), roughly a sixth of the announcement-window slope. The slope for $AR_{-1}$, the session immediately before the release, is small and insignificant. This pattern points to public information rather than leakage: in the two weeks before a firm reports, its competitors, suppliers and customers report, and their results partly reveal its own (an *information transfer*). Leakage of the release itself would show up most strongly just before publication, which is not what we see. The relative size of the pre-event and announcement slopes measures how much of the information reached prices before the release.
+
+When anticipation is substantial, two remedies are standard: widen the event window backwards to the first date at which the news could have leaked (accepting more noise), or identify the earliest public signal (a rumour, a regulatory filing) and treat it as a separate event.
+
+## 2. Confounding events
+
+A confounding event is other news, released in the event window, that also moves the price {cite:p}`McWilliamsSiegel1997`. Two kinds matter.
+
+* **Firm-specific confounders**: other announcements by the same firm (a dividend change, a merger, a management change) inside the event window. With a news database, flag them and either drop the events or report results with and without them.
+* **Market-wide confounders**: macroeconomic announcements, central bank decisions, elections. The market model removes the average market reaction, but not differences in exposure across firms, and the extra volatility on such days adds noise to every abnormal return.
+
+As an example of the second kind, we flag the earnings announcements whose window $[0, +1]$ contains an FOMC statement day.
+
+#%% code
+fomc = data.load_event_file("fomc_announcements")
+cal = ff.index
+fomc_days = set(timing.event_day(pd.to_datetime(fomc["timestamp"]).dt.tz_localize("America/New_York"), cal)["event_date"].dropna())
+win = res["dates_evt"][:, (res["taus_evt"] >= 0) & (res["taus_evt"] <= 1)]
+flag = np.array([any(pd.Timestamp(x) in fomc_days for x in row) for row in win])
+print(f"{flag.sum()} of {len(flag)} announcements ({flag.mean():.1%}) have an FOMC statement in [0, +1]")
+
+c = es.car(res, (0, 1))
+comp = pd.DataFrame({
+    "N": [int((~flag).sum()), int(flag.sum())],
+    "mean CAR[0,1] (%)": [100 * c["car"][~flag].mean(), 100 * c["car"][flag].mean()],
+    "sd CAR[0,1] (%)": [100 * c["car"][~flag].std(), 100 * c["car"][flag].std()],
+    "BMP t": [inf.bmp(es.subset(res, ~flag), (0, 1))["statistic"], inf.bmp(es.subset(res, flag), (0, 1))["statistic"]],
+}, index=["no FOMC statement in window", "FOMC statement in window"])
+comp
+
+#%% md
+About one announcement in eight shares its window with an FOMC statement. The dispersion of CARs is similar in the two groups, so the statements do not add noticeable noise to firm-level abnormal returns once the market model has removed the market's reaction. The mean CAR is lower in the flagged group, but the difference (about 0.26 percentage points) is less than its standard error of roughly 0.28 points. In this sample the macro confounder is not a concern. If the flagged group had a much larger dispersion or a different mean, its events should be analysed separately or with a normal-return model that includes the relevant factors (for example an interest-rate factor). Screening is cheap and should be reported in every study. Session 14 meets a confounder that is not cheap to dismiss: a speech by the Federal Reserve chair on the same afternoon as the event under study.
+
+## 3. Voluntary events and the information they reveal
+
+Many events are decisions: a firm *chooses* to issue equity, to split its stock, to raise its dividend, to make an acquisition. If managers decide using private information, the decision itself is news. Two consequences follow {cite:p}`Acharya1988,Prabhala1997`.
+
+1. **The announcement return measures the market's surprise, not the value of the decision.** If the market expected a firm to act with high probability, little is learned when it does.
+2. **Cross-sectional regressions are biased.** Characteristics that predict whether a firm acts are correlated with how surprising the action is, so regressing CARs on them confounds the effect of the characteristic with the effect of the surprise.
+
+### 3.1 A model
+
+Let firm $i$ undertake the event ($E_i = 1$) when
+$$
+\mathbf z_i'\boldsymbol\gamma + u_i > 0, \qquad u_i \sim N(0, 1),
+$$
+where $\mathbf z_i$ is public and $u_i$ is private information of the manager that is also relevant for value. The market knows $\mathbf z_i$ and $\boldsymbol\gamma$. Before the announcement, its expectation of $u_i$ is zero; after observing $E_i = 1$, it is $E[u_i \mid u_i > -\mathbf z_i'\boldsymbol\gamma] = \lambda(\mathbf z_i'\boldsymbol\gamma)$, where $\lambda(x) = \phi(x)/\Phi(x)$ is the inverse Mills ratio. If each unit of $u$ is worth $\pi$, and the event itself changes value by $\theta$, the announcement return of an event firm is
+$$
+CAR_i = \theta + \pi\,\lambda(\mathbf z_i'\boldsymbol\gamma) + \eta_i .
+$$ (eq-cond)
+
+The term $\pi\lambda(\cdot)$ is the information effect. It is largest for firms that were *unlikely* to act (low $\mathbf z_i'\boldsymbol\gamma$), whose decision is the biggest surprise. {cite:t}`Prabhala1997` shows that the standard event study still tests correctly whether there is any information effect, but that its magnitude and any cross-sectional relation must be interpreted through this model. Estimation follows {cite:t}`Heckman1979`: a probit for the decision on all firms, then a regression of event firms' CARs on the fitted inverse Mills ratio.
+
+### 3.2 A simulation
+
+The point of the model is conceptual, so we illustrate it with simulated data whose true parameters are known. One public characteristic $z_1$ (think of leverage) predicts the decision, and it has no effect on value of its own.
+
+#%% code
+rng = np.random.default_rng(7)
+n = 20000
+z1 = rng.normal(0, 1, n)
+gamma0, gamma1 = -1.0, 0.8                # decision: E = 1 if gamma0 + gamma1*z1 + u > 0
+theta, pi = 0.0, 0.03                     # the event itself creates no value; private information does
+u = rng.normal(0, 1, n)
+E = (gamma0 + gamma1 * z1 + u > 0).astype(int)
+xb = gamma0 + gamma1 * z1
+lam_true = stats.norm.pdf(xb) / stats.norm.cdf(xb)
+car = theta + pi * lam_true + rng.normal(0, 0.03, n)       # announcement return of event firms
+sim = pd.DataFrame({"z1": z1, "E": E, "car": car})
+ev_firms = sim[sim["E"] == 1].copy()
+print(f"share of firms that announce: {E.mean():.1%}; mean CAR of announcers: {100 * ev_firms['car'].mean():.2f}% "
+      f"(t = {ev_firms['car'].mean() / ev_firms['car'].sem():.1f})")
+
+#%% md
+Even though the event creates no value ($\theta = 0$), announcers earn a significantly positive average CAR: the decision reveals favourable private information. A naive cross-sectional regression then finds that the public characteristic "explains" the reaction:
+
+#%% code
+naive = smf.ols("car ~ z1", ev_firms).fit(cov_type="HC1")
+probit = sm.Probit(sim["E"], sm.add_constant(sim[["z1"]])).fit(disp=0)
+xb_hat = probit.fittedvalues.loc[ev_firms.index]
+ev_firms["imr"] = stats.norm.pdf(xb_hat) / stats.norm.cdf(xb_hat)
+cond = smf.ols("car ~ imr", ev_firms).fit(cov_type="HC1")
+pd.DataFrame({
+    "naive: CAR on z1": [naive.params["Intercept"], naive.params["z1"], np.nan],
+    "conditional: CAR on IMR": [cond.params["Intercept"], np.nan, cond.params["imr"]],
+    "true value": [theta, 0.0, pi],
+}, index=["intercept (theta)", "z1", "information coefficient (pi)"]).round(4)
+
+#%% md
+The naive regression attributes a *negative* effect to $z_1$, which in truth has none. Firms with high $z_1$ were expected to act, so their action reveals less good news. The conditional model recovers both the zero value effect of the event and the information coefficient. In real applications the inverse Mills ratio is identified mainly by its non-linearity unless $\mathbf z_i$ contains a variable that affects the decision but not the reaction; without such an exclusion restriction, estimates are fragile {cite:p}`LiPrabhala2007`.
+
+#%% code
+fig, ax = plt.subplots(figsize=(8.5, 3.8))
+bins = pd.qcut(ev_firms["z1"], 15)
+g = ev_firms.groupby(bins, observed=True).agg(z=("z1", "mean"), car=("car", "mean"), imr=("imr", "mean"))
+ax.plot(g["z"], 100 * g["car"], "o", color=plotting.BLUE, label="mean CAR of announcers")
+ax.plot(g["z"], 100 * (cond.params["Intercept"] + cond.params["imr"] * g["imr"]), color=plotting.ORANGE, label="fitted conditional model")
+ax.axhline(0, color="0.5", lw=0.8)
+ax.set(xlabel="public characteristic z1 (probability of announcing rises to the right)", ylabel="CAR (%)",
+       title="Announcement returns are smaller when the event was expected")
+ax.legend(); plt.show()
+
+#%% md
+## 4. Practical checklist
+
+* **Anticipation.** Plot the CAAR from well before the event; test whether pre-event returns predict the news; use the earliest public signal as the event date.
+* **Confounders.** Screen each event window for firm-specific news and for macroeconomic announcements; report results with and without flagged events.
+* **Voluntary events.** Ask who decides and what they know. Interpret the announcement return as news relative to expectations, and treat cross-sectional coefficients on variables that predict the decision with caution; model the decision explicitly when it matters.
+* **Scheduled versus unscheduled events.** For scheduled events (earnings, central bank meetings) the timing is known and only the content is news; for unscheduled events (mergers, recalls) the occurrence itself is news.
+
+## Exercises
+
+:::{exercise} Pre-announcement drift by timing
+:label: ex-11-1
+Split the leakage regression of Section 1 by the timing of the release (before the open or after the close). For after-close releases, $\tau = -1$ is the session *on the day of the release*. Does the slope on the surprise differ between the two groups? What would explain a difference?
+:::
+
+:::{solution} ex-11-1
+:class: dropdown
+```python
+for t in ["before_open", "after_close"]:
+    s = d[d["timing"] == t]
+    m = smf.ols("I(100 * car_m1) ~ sue_rank", s).fit(cov_type="HC1")
+    print(t, m.params["sue_rank"], m.tvalues["sue_rank"])
+```
+For after-close releases, the session of $\tau = -1$ ends a few minutes before the release; a slope on the surprise would indicate trading on information shortly before publication. For before-open releases, $\tau = -1$ ends more than twelve hours earlier.
+:::
+
+:::{exercise} Exclusion restriction
+:label: ex-11-2
+In the simulation, add a second public variable $z_2$ that affects the decision but not the announcement return. Re-estimate the conditional model with both variables in the probit. How does the precision of the information coefficient change? Repeat with $z_2$ excluded from the probit.
+:::
+
+:::{solution} ex-11-2
+:class: dropdown
+With an instrument that shifts the decision without affecting the reaction, the inverse Mills ratio varies independently of the variables in the outcome equation and the information coefficient is estimated much more precisely. Without it, identification rests on the curvature of $\lambda(\cdot)$ and the standard error is larger.
+:::
+
+:::{exercise} Partial anticipation
+:label: ex-11-3
+Suppose an event has value $\theta$ and the market assigned it a probability $p_i$ before the announcement. Show that the announcement return is $(1 - p_i)\theta$. Design a regression that estimates $\theta$ when a proxy for $p_i$ (for example a prediction-market price or an analyst survey) is available.
+:::
+
+:::{solution} ex-11-3
+:class: dropdown
+Before the announcement the price reflects $p_i\theta$; afterwards it reflects $\theta$, so the change is $(1-p_i)\theta$. Regress $CAR_i$ on $(1 - \hat p_i)$ without an intercept, or with an intercept that should be zero; the slope estimates $\theta$. Measurement error in $\hat p_i$ attenuates the estimate.
+:::

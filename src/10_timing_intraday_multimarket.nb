@@ -1,0 +1,197 @@
+#%% md
+# Session 10. Timing: intraday data and events across markets
+
+The precision of an event study depends on how narrowly the event can be bracketed in time. A daily return contains a whole session of unrelated news; a thirty-minute return around a release contains very little else. This session uses intraday prices to measure the reaction to monetary policy statements within minutes, and daily prices from several countries to show how one announcement reaches markets that trade at different hours.
+
+**Learning objectives.**
+
+1. Explain why narrower windows increase power, and when they miss part of the reaction.
+2. Measure intraday reactions and test them against an empirical distribution of non-event returns.
+3. Map one announcement to the correct trading session in markets with different hours.
+4. Choose a counterfactual when the event moves the whole market.
+
+**Key readings.** {cite:t}`PatellWolfson1984`; {cite:t}`BarclayLitzenberger1988`; {cite:t}`GurkaynakSackSwanson2005`; {cite:t}`NakamuraSteinsson2018`; {cite:t}`CampbellCowanSalotti2010`.
+
+#%% code
+import sys, pathlib, warnings
+ROOT = next(p for p in [pathlib.Path.cwd(), *pathlib.Path.cwd().parents] if (p / "eventstudy").is_dir())
+sys.path.insert(0, str(ROOT))
+warnings.filterwarnings("ignore", category=FutureWarning)
+
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+from scipy import stats
+import eventstudy as es
+from eventstudy import data, timing, plotting
+
+plotting.set_style()
+pd.options.display.float_format = "{:.4f}".format
+
+#%% md
+## 1. Window width and power
+
+Suppose an event adds an abnormal return $\delta$ concentrated in a short interval, and returns outside the interval are noise with variance $\sigma^2$ per unit of time. A window of length $w$ that contains the reaction has signal $\delta$ and noise variance $w\sigma^2$, so the signal-to-noise ratio is $\delta/(\sigma\sqrt{w})$. Halving the window raises it by a factor of $\sqrt 2$; moving from a full trading day of 390 minutes to 30 minutes raises it by a factor of about 3.6. The limit is the speed of price adjustment: the window must be long enough to contain the reaction. {cite:t}`PatellWolfson1984` found that most of the price response to earnings and dividend news occurs within minutes, with some continuing for a few hours. For monetary policy, {cite:t}`GurkaynakSackSwanson2005` use a window from 10 minutes before to 20 minutes after the statement, which has become the standard in high-frequency identification {cite:p}`NakamuraSteinsson2018`.
+
+## 2. Intraday reactions to FOMC statements
+
+Yahoo Finance provides five-minute bars for about the last 60 days. The course caches the first download (see the data appendix), which covers the FOMC statements of 28 October and 9 December 2026. The assets are the S&P 500 ETF (SPY), the Nasdaq-100 ETF (QQQ), the long-term Treasury ETF (TLT) and the US dollar index ETF (UUP). Bars are labelled by their start time, so the price "at 14:00" is the close of the 13:55 bar.
+
+#%% code
+px = data.load_intraday(["SPY", "QQQ", "TLT", "UUP"])
+fomc = data.load_event_file("fomc_announcements")
+fomc_ts = pd.to_datetime(fomc["timestamp"]).dt.tz_localize("America/New_York")
+in_sample = fomc_ts[(fomc_ts >= px.index.min()) & (fomc_ts <= px.index.max())]
+print(f"intraday sample: {px.index.min()} to {px.index.max()}; statements covered: {[str(t) for t in in_sample]}")
+if len(in_sample) == 0:
+    raise RuntimeError("The cached intraday file does not cover any FOMC statement; see the data appendix.")
+
+def price_at(day, hhmm):
+    """Close of the bar that ends at hhmm (i.e. starts five minutes earlier)."""
+    t = pd.Timestamp(f"{day} {hhmm}", tz="America/New_York") - pd.Timedelta(minutes=5)
+    return px.loc[t] if t in px.index else pd.Series(np.nan, index=px.columns)
+
+days = sorted(set(px.index.date))
+def window_returns(start, end):
+    out = {d: price_at(d, end) / price_at(d, start) - 1 for d in days}
+    return pd.DataFrame(out).T
+
+w_tight = window_returns("13:50", "14:20")       # Gurkaynak-Sack-Swanson window
+w_day = window_returns("09:35", "16:00")         # most of the session (first bar excluded)
+event_days = [t.date() for t in in_sample]
+w_tight.loc[event_days].mul(100).round(3)
+
+#%% md
+To judge whether these moves are large, compare them with the distribution of returns over the **same clock window on days without a statement**. This empirical null makes no assumption about the shape of the distribution and accounts for the intraday pattern of volatility.
+
+#%% code
+null_t = w_tight.drop(index=event_days).dropna()
+null_d = w_day.drop(index=event_days).dropna()
+rows = []
+for d in event_days:
+    for a in px.columns:
+        x, xd = w_tight.loc[d, a], w_day.loc[d, a]
+        rows.append({"date": d, "asset": a,
+                     "13:50-14:20 return (%)": 100 * x,
+                     "z vs. non-event days": (x - null_t[a].mean()) / null_t[a].std(),
+                     "share of non-event days with larger |move|": np.mean(np.abs(null_t[a]) >= abs(x)),
+                     "full-day z": (xd - null_d[a].mean()) / null_d[a].std()})
+tab = pd.DataFrame(rows).set_index(["date", "asset"])
+print(f"non-event days in the null distribution: {len(null_t)}")
+tab.round(3)
+
+#%% md
+The last column repeats the comparison with returns over the whole session. For an asset that moves sharply at 14:00, the half-hour window produces a much larger standardized move than the full day, because the window excludes several hours of unrelated variation. On 9 December, for example, SPY fell by about 0.7% between 13:50 and 14:20, a move more than four standard deviations from the mean of non-event days, yet its return over the whole session was unremarkable. With about 50 non-event days, the empirical percentiles are coarse: a move larger than every non-event move has an estimated exceedance share of zero, which means "less than about 2%".
+
+#%% code
+fig, axes = plt.subplots(1, len(px.columns), figsize=(13, 3.4), sharex=True)
+clock = pd.date_range("2000-01-01 13:00", "2000-01-01 16:00", freq="5min").strftime("%H:%M")
+for ax, a in zip(axes, px.columns):
+    paths = {}
+    for d in days:
+        p0 = price_at(d, "13:30")[a]
+        s = [price_at(d, c)[a] / p0 - 1 for c in clock]
+        paths[d] = s
+    P = pd.DataFrame(paths, index=clock) * 100
+    non = P.drop(columns=event_days)
+    ax.fill_between(range(len(clock)), non.quantile(0.05, axis=1), non.quantile(0.95, axis=1), color="0.85", label="5-95% of other days")
+    for d, c in zip(event_days, [plotting.ORANGE, plotting.BLUE]):
+        ax.plot(range(len(clock)), P[d], color=c, lw=1.5, label=str(d))
+    ax.axvline(list(clock).index("14:00"), color="0.3", ls="--", lw=1)
+    ax.axvline(list(clock).index("14:30"), color="0.3", ls=":", lw=1)
+    ax.set_xticks([0, 12, 18, 24, 36]); ax.set_xticklabels([clock[i] for i in [0, 12, 18, 24, 36]], fontsize=8)
+    ax.set_title(a)
+axes[0].set_ylabel("return since 13:30 (%)"); axes[0].legend(fontsize=7, loc="lower left")
+fig.suptitle("Intraday paths on FOMC days: statement at 14:00 (dashed), press conference at 14:30 (dotted)", fontweight="bold")
+fig.tight_layout(); plt.show()
+
+#%% md
+Two features of the paths are typical of monetary policy announcements. The statement at 14:00 moves prices within the first five-minute bar. The press conference at 14:30 often moves them again, sometimes in the opposite direction: on 9 December the dollar's jump after the statement was fully reversed during the press conference, and equities recovered part of their fall. A window that stops at 14:20 measures the reaction to the statement but not to the chair's remarks, and a daily return mixes both with everything else that happened that day. Choosing the window is choosing the question.
+
+With two events, this section illustrates a method rather than a result. Research applications use hundreds of announcements from licensed tick data and, instead of raw returns, relate the reaction to a measure of the policy *surprise* (for example the change in federal funds futures in the same window, as in {cite:t}`Kuttner2001` and {cite:t}`BernankeKuttner2005`).
+
+## 3. One announcement, many markets
+
+When an event occurs at a time when some markets are closed, each market's event day is its first session after the release. The US tariff announcement began at 16:05 New York time on Wednesday 2 April 2025 (see `data/events/market_wide_events.csv`), after the US close. In UTC, that is 20:05.
+
+| Market | Index | Local session (local time) | Session in UTC on 2-3 April 2025 | First session after 20:05 UTC on 2 April |
+|---|---|---|---|---|
+| Tokyo | Nikkei 225 | 09:00-15:30 | 00:00-06:30 | Thursday 3 April |
+| Hong Kong | Hang Seng | 09:30-16:00 | 01:30-08:00 | Thursday 3 April |
+| Frankfurt | DAX | 09:00-17:30 | 07:00-15:30 | Thursday 3 April |
+| London | FTSE 100 | 08:00-16:30 | 07:00-15:30 | Thursday 3 April |
+| New York | S&P 500 | 09:30-16:00 | 13:30-20:00 | Thursday 3 April |
+
+Every market's event day is the session dated 3 April in local time. With a different release time the dates would differ: a release at 10:00 New York time is a same-day event in Europe and in New York, but reaches Tokyo only on the next local date. Building the event-day table explicitly, as above, is safer than shifting dates by rule of thumb {cite:p}`CampbellCowanSalotti2010`.
+
+#%% code
+idx = ["^N225", "^HSI", "^GDAXI", "^FTSE", "^GSPC"]
+names = {"^N225": "Nikkei 225", "^HSI": "Hang Seng", "^GDAXI": "DAX", "^FTSE": "FTSE 100", "^GSPC": "S&P 500"}
+ret = data.load_returns(idx)
+rows = {}
+for t in idx:
+    r = ret[t].dropna()
+    est = r.loc["2024-03-01":"2025-02-28"]
+    z = (r.loc["2025-03-31":"2025-04-10"] - est.mean()) / est.std()
+    rows[names[t]] = pd.DataFrame({"return (%)": 100 * r.loc["2025-03-31":"2025-04-10"], "z": z})
+panel = pd.concat(rows, axis=1)
+panel.index = panel.index.strftime("%a %d %b")
+panel.round(2)
+
+#%% md
+The table reports local-currency index returns and their standardized values, using each market's mean and standard deviation over the year to February 2025. Missing values are local holidays (Hong Kong was closed on 4 April for the Ching Ming festival). Every market falls on its first session after the announcement, 3 April in local time. The standardized falls are largest in New York and Europe; the Asian indices fell less on 3 April and far more on 7 April, their first session after China announced retaliatory tariffs on 4 April. A single "event day" therefore captures only the first round of a sequence of news, and a multi-day window measures the cumulative effect of the announcement *and* of the responses to it. The reaction in Asia is recorded on the same calendar date as in New York even though Asian markets traded first: their 3 April session began about four hours after the announcement.
+
+### Choosing a counterfactual for a market-wide event
+
+The market model cannot measure the reaction of the market itself. For an index, the counterfactual must come from elsewhere:
+
+* a **constant-mean model**, as in the table above, standardizing by the pre-event volatility (or by a GARCH forecast, Session 9);
+* a **less exposed benchmark**: for example, the reaction of one country relative to another, which is the difference-in-differences logic of Session 12;
+* an **empirical null**, comparing the event-day return with the distribution of returns on other days, as in Section 2.
+
+Two further choices matter in international studies. **Currency**: local-currency returns measure the reaction for local investors; adding the exchange-rate return measures it for a dollar investor, and on 3 April 2025 the two differed because the dollar itself fell sharply. **Overlap**: European and US markets overlap for two hours a day, so part of the reaction to a US release during US trading reaches Europe on the same date and part on the next date.
+
+## 4. Summary
+
+* Narrow windows raise power in proportion to the square root of the reduction in window length, provided they contain the reaction.
+* Intraday event studies need precise time stamps, careful bar alignment, and a null distribution over the same clock window.
+* For events that affect markets in different time zones, build the event-day table from the release time in UTC and each market's session hours.
+* For market-wide events, the counterfactual cannot be the market; use a constant-mean model with volatility scaling, an empirical null, or a less exposed comparison group.
+
+## Exercises
+
+:::{exercise} Window width
+:label: ex-10-1
+For SPY on the two FOMC days, compute the return over windows of 10, 30, 60 and 120 minutes centred on 14:00 (for example 13:55 to 14:05), and the corresponding $z$ statistics against non-event days. At which width is the reaction most clearly distinguished from noise?
+:::
+
+:::{solution} ex-10-1
+:class: dropdown
+```python
+for a, b in [("13:55", "14:05"), ("13:45", "14:15"), ("13:30", "14:30"), ("13:00", "15:00")]:
+    w = window_returns(a, b)["SPY"]
+    nul = w.drop(index=event_days).dropna()
+    print(a, b, ((w.loc[event_days] - nul.mean()) / nul.std()).round(2).to_dict())
+```
+The $z$ statistic is largest for the narrowest window that still contains the reaction; windows that include the press conference may raise or lower it depending on whether the chair's remarks reinforced or reversed the statement's effect.
+:::
+
+:::{exercise} Dollar returns
+:label: ex-10-2
+Download the EUR/USD and USD/JPY exchange rates from Yahoo Finance (`EURUSD=X`, `JPY=X`) with `data.load_prices`, and convert the DAX and Nikkei returns into US dollars for 31 March to 10 April 2025. How does the reaction on 3 April change for a dollar investor?
+:::
+
+:::{solution} ex-10-2
+:class: dropdown
+A dollar investor's return is $(1 + R^{local})(1 + R^{FX}) - 1$, where $R^{FX}$ is the change in the dollar value of one unit of local currency. On 3 April 2025 the dollar weakened against the euro and the yen, so the dollar return of European and Japanese stocks fell less than their local-currency return.
+:::
+
+:::{exercise} Your own intraday study
+:label: ex-10-3
+If you run the notebook after deleting `data/cache/intraday_5m.csv.gz`, the loader downloads the most recent 60 days. Identify a scheduled release in that period (an FOMC statement, a CPI release at 08:30, an earnings release of a large firm), and repeat the analysis of Section 2 for it. Explain how you would treat a release at 08:30, before the cash market opens.
+:::
+
+:::{solution} ex-10-3
+:class: dropdown
+For a release before the open, the first available intraday price is the opening trade at 09:30, so the narrowest window is from the previous close to shortly after the open. Pre-market and futures data, which trade at 08:30, allow a tighter window; with ETF data only, the overnight return is the event window.
+:::

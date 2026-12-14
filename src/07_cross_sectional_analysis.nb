@@ -1,0 +1,257 @@
+#%% md
+# Session 7. Explaining abnormal returns: cross-sectional analysis
+
+Tests of the CAAR ask whether events move prices on average. The more interesting question is usually *why some events move prices more than others*. Cross-sectional regressions of CARs on event and firm characteristics answer it. This session sets out the econometrics of these regressions and applies them to the classic case: the relation between the earnings surprise and the announcement return, the **earnings response coefficient**.
+
+**Learning objectives.**
+
+1. Specify a cross-sectional regression of CARs and state the conditions under which its coefficients are interpretable.
+2. Choose standard errors that account for heteroskedasticity and for correlation within event dates and within firms.
+3. Estimate Fama-MacBeth regressions and compare them with pooled regressions.
+4. Detect nonlinearity and influential observations.
+5. Discuss selection and endogeneity in the explanatory variables.
+
+**Key readings.** {cite:t}`KothariWarner2007`, section 6; {cite:t}`Petersen2009`; {cite:t}`FamaMacBeth1973`; {cite:t}`White1980`; {cite:t}`FreemanTse1992`; {cite:t}`Prabhala1997`.
+
+#%% code
+import sys, pathlib, warnings
+ROOT = next(p for p in [pathlib.Path.cwd(), *pathlib.Path.cwd().parents] if (p / "eventstudy").is_dir())
+sys.path.insert(0, str(ROOT))
+warnings.filterwarnings("ignore", category=FutureWarning)
+
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import statsmodels.api as sm
+import statsmodels.formula.api as smf
+from statsmodels.iolib.summary2 import summary_col
+import eventstudy as es
+from eventstudy import data, samples, plotting
+
+plotting.set_style()
+pd.options.display.float_format = "{:.4f}".format
+
+#%% md
+## 1. The regression and its econometrics
+
+The second step of an event study regresses the CARs estimated in the first step on characteristics measured before the event:
+
+$$
+CAR_i = \gamma_0 + \boldsymbol\gamma'\mathbf x_i + \eta_i .
+$$ (eq-xs)
+
+Four features of the data shape the inference.
+
+**The dependent variable is estimated.** $CAR_i$ equals the true abnormal return plus prediction error from the normal-return model. Error in the dependent variable does not bias OLS coefficients as long as it is unrelated to $\mathbf x_i$, but it adds variance, and that variance differs across events.
+
+**Heteroskedasticity.** The variance of $\eta_i$ varies with each firm's volatility and with the size of its news. Heteroskedasticity-consistent standard errors {cite:p}`White1980` are the minimum. Weighted least squares with weights $1/\hat\sigma^2_{CAR_i}$ is efficient if the residual variance is proportional to the prediction-error variance, which is rarely the case when event-induced variance differs across events.
+
+**Correlation across events.** Events on the same date share market-wide news that the normal-return model does not remove; events of the same firm share firm-specific traits. {cite:t}`Petersen2009` shows that OLS standard errors understate uncertainty in either case and that clustering by the relevant dimension, or by both, fixes it. Fama-MacBeth regressions {cite:p}`FamaMacBeth1973`, which estimate one cross-section per period and average the coefficients, are robust to correlation within periods but not to persistent firm effects.
+
+**Endogeneity.** Characteristics are not randomly assigned. In merger studies, for example, the method of payment is chosen by the bidder in light of information that the market also uses, so its coefficient mixes the effect of payment with the information the choice reveals {cite:p}`Prabhala1997,LiPrabhala2007`. Regressions of CARs describe conditional relations; a causal reading requires an argument for why the characteristic varies independently of the unobserved determinants of the reaction (Sessions 11 and 12).
+
+## 2. The earnings response coefficient
+
+{cite:t}`BallBrown1968` showed that the sign of the earnings surprise predicts the sign of the announcement return. The **earnings response coefficient (ERC)** measures the strength of the relation: the CAR associated with a one-unit change in the surprise. We use the surprise relative to the analyst consensus, scaled by the share price two days before the announcement,
+
+$$
+SUE_i = \frac{EPS_i - \text{Consensus}_i}{P_{i,-2}},
+$$
+
+winsorized at the 1st and 99th percentiles {cite:p}`LivnatMendenhall2006`. The dependent variable is $CAR_i[0, +1]$ from the market model.
+
+#%% code
+ev, _ = samples.earnings_sample("2016-01-01", "2025-12-31")
+ff = data.load_ff_factors()
+R = data.load_returns(ev["ticker"].unique())
+res = es.run_event_study(ev, R, ff, "market", (-260, -11), (-10, 20))
+
+df = es.car(res, (0, 1)).join(res["events"][["sector", "timing", "sue", "log_mcap", "beta", "sigma"]])
+df["car_pct"] = 100 * df["car"]
+df["sue_pct"] = 100 * df["sue"]                       # surprise in percent of price
+df["after_close"] = (df["timing"] == "after_close").astype(int)
+df["date"] = pd.to_datetime(df["event_date"])
+df["quarter"] = df["date"].dt.to_period("Q").astype(str)
+df["sigma_pct"] = 100 * df["sigma"]
+df["sue_rank"] = df.groupby("quarter")["sue"].rank(pct=True)   # percentile within the calendar quarter
+d = df.dropna(subset=["log_mcap"]).copy()
+print(f"{len(d)} events with all variables; SUE in % of price: median {d['sue_pct'].median():.3f}, "
+      f"5th-95th percentiles {d['sue_pct'].quantile(.05):.3f} to {d['sue_pct'].quantile(.95):.3f}")
+
+#%% md
+### 2.1 The shape of the relation
+
+Before running a regression, look at the data. A binned scatter plot sorts events into twenty groups of the surprise percentile and plots the mean CAR of each group.
+
+#%% code
+bins = pd.qcut(d["sue_rank"], 20, labels=False)
+b = d.groupby(bins).agg(sue_rank=("sue_rank", "mean"), car=("car_pct", "mean"), se=("car_pct", "sem"))
+fig, axes = plt.subplots(1, 2, figsize=(11, 4))
+ax = axes[0]
+ax.errorbar(b["sue_rank"], b["car"], yerr=1.96 * b["se"], fmt="o", color=plotting.BLUE, capsize=2)
+ax.axhline(0, color="0.5", lw=0.8)
+ax.set(title="A. Mean CAR[0,1] by surprise percentile", xlabel="SUE percentile within quarter", ylabel="CAR[0,1] (%)")
+ax = axes[1]
+b2 = d.groupby(pd.qcut(d["sue_pct"], 20, labels=False, duplicates="drop")).agg(sue=("sue_pct", "mean"), car=("car_pct", "mean"))
+ax.plot(b2["sue"], b2["car"], marker="o", color=plotting.ORANGE)
+ax.axhline(0, color="0.5", lw=0.8); ax.axvline(0, color="0.5", lw=0.8)
+ax.set(title="B. Mean CAR[0,1] against the mean SUE of each group", xlabel="SUE (% of price)", ylabel="CAR[0,1] (%)")
+fig.tight_layout(); plt.show()
+
+#%% md
+The relation is monotonic but not linear in the raw surprise (panel B). The response is steep for small surprises around zero and flattens for large ones in either direction, the S-shape documented by {cite:t}`FreemanTse1992`. Large surprises are more often transitory (one-off items) and are partly anticipated, so each additional unit of surprise carries less news. Two practical implications follow: a linear regression on raw SUE is dominated by the extremes, and a specification in percentiles (panel A), which is nearly linear, is easier to interpret.
+
+### 2.2 Pooled regressions and standard errors
+
+We estimate the ERC with the surprise percentile, which ranges from 0 to 1, so that its coefficient is the difference in CAR between the most and least surprising announcements of a quarter. Controls are measured before the event: log market capitalization, the market-model beta and residual volatility from the estimation window, a dummy for releases after the close, and sector fixed effects. We report four standard errors for the main specification.
+
+#%% code
+f = "car_pct ~ sue_rank + log_mcap + beta + sigma_pct + after_close + C(sector)"
+fits = {
+    "OLS": smf.ols(f, d).fit(),
+    "HC1": smf.ols(f, d).fit(cov_type="HC1"),
+    "cluster: date": smf.ols(f, d).fit(cov_type="cluster", cov_kwds={"groups": d["date"].factorize()[0]}),
+    "cluster: date and firm": smf.ols(f, d).fit(cov_type="cluster", cov_kwds={
+        "groups": np.column_stack([d["date"].factorize()[0], d["ticker"].factorize()[0]])}),
+}
+rows = []
+for name, m in fits.items():
+    for v in ["sue_rank", "log_mcap", "beta", "sigma_pct", "after_close"]:
+        rows.append((name, v, m.params[v], m.bse[v], m.tvalues[v]))
+se_tab = pd.DataFrame(rows, columns=["errors", "variable", "coef", "se", "t"]).pivot(index="variable", columns="errors", values=["se", "t"])
+print(f"coefficients (identical across columns):\n{fits['OLS'].params[['sue_rank', 'log_mcap', 'beta', 'sigma_pct', 'after_close']].round(3)}")
+se_tab.round(3)
+
+#%% md
+The coefficient on the surprise percentile says that, within a quarter, moving from the least to the most surprising announcement is associated with a difference in CAR$[0,+1]$ of about 4.2 percentage points. Its $t$ statistic exceeds 9 under every standard error. The standard errors nevertheless differ in an instructive way. Heteroskedasticity-consistent errors are larger than OLS errors for every variable. Clustering by date and by firm raises the standard error of the surprise coefficient by about 30% relative to HC1: announcements by the same firm, and on the same date, are not independent draws. For the controls, two-way clustering changes little, and with about 100 firms the firm dimension provides relatively few clusters, so these standard errors are themselves estimated with noticeable error. Smaller firms (within the S&P 100) react more on average, which is the only control that matters.
+
+### 2.3 Nonlinearity, interactions and the timing of releases
+
+#%% code
+d["sue_dec"] = pd.qcut(d["sue_rank"], 10, labels=False) + 1
+d["large"] = (d["log_mcap"] > d.groupby("quarter")["log_mcap"].transform("median")).astype(int)
+specs = {
+    "(1) linear SUE (% of price)": "car_pct ~ sue_pct",
+    "(2) SUE percentile": "car_pct ~ sue_rank",
+    "(3) percentile x large firm": "car_pct ~ sue_rank * large",
+    "(4) percentile + controls": f,
+}
+cl = {"groups": np.column_stack([d["date"].factorize()[0], d["ticker"].factorize()[0]])}
+models_ = [smf.ols(s, d).fit(cov_type="cluster", cov_kwds=cl) for s in specs.values()]
+print(summary_col(models_, model_names=list(specs), stars=True,
+                  regressor_order=["sue_pct", "sue_rank", "large", "sue_rank:large", "log_mcap", "beta", "sigma_pct", "after_close"],
+                  drop_omitted=True, info_dict={"N": lambda m: f"{int(m.nobs)}", "R2": lambda m: f"{m.rsquared:.3f}"}))
+
+#%% md
+* Column (1) uses the raw surprise. Its $R^2$ is about two-thirds of that of column (2): a linear function of the raw surprise fits the S-shaped relation poorly.
+* Column (3) asks whether the ERC differs by firm size. The interaction term is small and insignificant: within the S&P 100, larger firms do not respond differently to a given surprise percentile.
+* Even the best specification explains only a modest share of the variance of CARs. The EPS surprise is one piece of the news in an earnings release; revenue, margins and guidance carry much of the rest.
+
+## 3. Fama-MacBeth regressions
+
+An alternative to pooled regressions with clustered errors is to run one cross-sectional regression per calendar quarter and average the coefficients, using the time-series standard deviation of the quarterly estimates for inference {cite:p}`FamaMacBeth1973`.
+
+#%% code
+fm = []
+for q, g in d.groupby("quarter"):
+    if len(g) > 30:
+        m = smf.ols("car_pct ~ sue_rank + log_mcap + beta + sigma_pct + after_close", g).fit()
+        fm.append(m.params.rename(q))
+fm = pd.DataFrame(fm)
+fm_summary = pd.DataFrame({"mean": fm.mean(), "se": fm.std(ddof=1) / np.sqrt(len(fm))})
+fm_summary["t"] = fm_summary["mean"] / fm_summary["se"]
+print(f"{len(fm)} quarterly cross-sections")
+fm_summary
+
+#%% code
+fig, ax = plt.subplots(figsize=(10, 3.4))
+ax.plot(pd.PeriodIndex(fm.index, freq="Q").to_timestamp(), fm["sue_rank"], marker="o", ms=3, color=plotting.BLUE)
+ax.axhline(fm["sue_rank"].mean(), color=plotting.ORANGE, ls="--", label="average")
+ax.set(title="Quarterly estimates of the response to the surprise percentile", ylabel="coefficient (pp of CAR)")
+ax.legend(); plt.show()
+
+#%% md
+The Fama-MacBeth estimate of the response to the surprise is close to the pooled estimate, and the quarterly estimates are positive in 39 of the 40 quarters. The method's standard errors capture correlation among firms within a quarter, but if a firm's residuals are correlated across quarters the time series of estimates is autocorrelated and the standard errors are too small. The first-order autocorrelation of the quarterly surprise coefficients is small (below 0.1), so this concern does not apply here.
+
+## 4. Weighted least squares
+
+#%% code
+w = 1 / d["var_car"]
+wls = smf.wls("car_pct ~ sue_rank + log_mcap + beta + sigma_pct + after_close", d, weights=w).fit(cov_type="cluster", cov_kwds=cl)
+ols = smf.ols("car_pct ~ sue_rank + log_mcap + beta + sigma_pct + after_close", d).fit(cov_type="cluster", cov_kwds=cl)
+pd.DataFrame({"OLS coef": ols.params, "OLS se": ols.bse, "WLS coef": wls.params, "WLS se": wls.bse}).round(3)
+
+#%% md
+WLS gives more weight to low-volatility firms. If the ERC were the same for all firms, both estimators would estimate the same coefficient and WLS would be more precise. A difference between the two estimates signals that the response varies with volatility, in which case the two estimators answer different questions: OLS estimates an equally weighted average response, WLS a precision-weighted one.
+
+## 5. Influential observations and robustness
+
+#%% code
+m = smf.ols("car_pct ~ sue_rank + log_mcap + beta + sigma_pct + after_close", d).fit()
+infl = m.get_influence()
+cooks = pd.Series(infl.cooks_distance[0], index=d.index)
+top = d.loc[cooks.nlargest(5).index, ["ticker", "event_date", "car_pct", "sue_pct"]].assign(cooks_d=cooks.nlargest(5))
+print("most influential events:"); print(top.to_string())
+
+rob = {}
+rob["baseline"] = m.params["sue_rank"]
+rob["drop top 1% Cook's distance"] = smf.ols(m.model.formula, d[cooks < cooks.quantile(0.99)]).fit().params["sue_rank"]
+rob["exclude 2020"] = smf.ols(m.model.formula, d[d["date"].dt.year != 2020]).fit().params["sue_rank"]
+rob["dependent variable winsorized at 1%"] = smf.ols(m.model.formula.replace("car_pct", "car_w"),
+    d.assign(car_w=d["car_pct"].clip(*d["car_pct"].quantile([.01, .99])))).fit().params["sue_rank"]
+rob["five-factor CARs"] = None
+r5 = es.run_event_study(ev, R, ff, "ff5", (-260, -11), (-10, 20))
+d5 = es.car(r5, (0, 1))[["ticker", "event_date", "car"]].rename(columns={"car": "car5"})
+d5 = d.merge(d5, on=["ticker", "event_date"])
+rob["five-factor CARs"] = smf.ols(m.model.formula.replace("car_pct", "I(100 * car5)"), d5).fit().params["sue_rank"]
+pd.Series(rob).to_frame("coefficient on SUE percentile")
+
+#%% md
+The coefficient is stable across these choices, which is what a robust finding looks like. A useful habit is to report such a table alongside the main regression, with the choices fixed before the results are seen.
+
+## 6. Summary
+
+* Cross-sectional regressions of CARs describe how reactions vary with characteristics measured before the event.
+* Use standard errors clustered by event date and by firm; report Fama-MacBeth estimates as a check.
+* Look at the shape of the relation before imposing linearity; the earnings response is S-shaped in the raw surprise and close to linear in its percentile.
+* Coefficients are conditional associations. Selection of firms into events, and of events into characteristics, limits causal interpretation.
+
+## Exercises
+
+:::{exercise} Window choice
+:label: ex-7-1
+Re-estimate specification (4) with $CAR[-1, +1]$, $CAR[0, +5]$ and $CAR[2, 20]$ as dependent variables. Does the surprise predict abnormal returns after the announcement? Relate your answer to Session 3 and Session 8.
+:::
+
+:::{solution} ex-7-1
+:class: dropdown
+```python
+for w in [(-1, 1), (0, 5), (2, 20)]:
+    y = 100 * es.car(res, w)["car"].reindex(d.index)
+    print(w, smf.ols(f.replace("car_pct", "y"), d.assign(y=y)).fit(cov_type="cluster", cov_kwds=cl).params["sue_rank"])
+```
+A positive coefficient for $[2, 20]$ would indicate post-announcement drift in the direction of the surprise. Session 8 tests drift with long-horizon methods, which handle the overlap of post-event windows.
+:::
+
+:::{exercise} Sector heterogeneity
+:label: ex-7-2
+Interact the surprise percentile with sector dummies. In which sectors is the response strongest? Propose an economic explanation.
+:::
+
+:::{solution} ex-7-2
+:class: dropdown
+```python
+smf.ols("car_pct ~ sue_rank * C(sector)", d).fit(cov_type="cluster", cov_kwds=cl).params.filter(like="sue_rank")
+```
+The ERC is larger when earnings are more persistent and when growth expectations make current earnings more informative about future cash flows; it is smaller for firms whose earnings are dominated by transitory items or regulated returns.
+:::
+
+:::{exercise} Firm fixed effects
+:label: ex-7-3
+Add firm fixed effects to specification (4). What variation identifies the ERC once firm effects are included, and why does the coefficient on log market capitalization change so much?
+:::
+
+:::{solution} ex-7-3
+:class: dropdown
+With firm fixed effects, the ERC is identified from variation in surprises within each firm over time, and the size coefficient from changes in a firm's own market value, which are small relative to the differences between firms. The size coefficient therefore becomes imprecise and can change sign.
+:::

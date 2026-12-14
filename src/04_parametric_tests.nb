@@ -1,0 +1,231 @@
+#%% md
+# Session 4. Parametric test statistics
+
+Aggregation produces an estimate; a test tells us whether the estimate is distinguishable from zero. Event-study tests differ in how they estimate the standard error of the average abnormal return, and therefore in the assumptions they make about the data. This session derives the main parametric tests, applies them to the earnings sample and to an event that hits every firm on the same day, and shows which assumptions matter in each case.
+
+**Learning objectives.**
+
+1. Derive the cross-sectional, Patell, BMP, Kolari-Pynnönen, crude-dependence and date-clustered statistics.
+2. Explain what event-induced variance and cross-sectional correlation do to each statistic.
+3. Choose the test that fits the structure of a sample, in particular whether events share calendar dates.
+4. Account for testing several windows.
+
+**Key readings.** {cite:t}`BrownWarner1980,BrownWarner1985`; {cite:t}`Patell1976`; {cite:t}`BoehmerMusumeciPoulsen1991`; {cite:t}`KolariPynnonen2010`; {cite:t}`KothariWarner2007`.
+
+#%% code
+import sys, pathlib, warnings
+ROOT = next(p for p in [pathlib.Path.cwd(), *pathlib.Path.cwd().parents] if (p / "eventstudy").is_dir())
+sys.path.insert(0, str(ROOT))
+warnings.filterwarnings("ignore", category=FutureWarning)
+
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import statsmodels.api as sm
+from scipy import stats
+import eventstudy as es
+from eventstudy import data, samples, plotting, inference as inf
+
+plotting.set_style()
+pd.options.display.float_format = "{:.4f}".format
+
+#%% md
+## 1. The testing problem
+
+The null hypothesis is that the event does not affect expected returns, $H_0: E[CAR_i(\tau_a, \tau_b)] = 0$. Every statistic has the form
+
+$$
+T = \frac{\widehat{CAAR}}{\widehat{SE}(\widehat{CAAR})},
+$$
+
+possibly after reweighting the events. The statistics differ in three assumptions:
+
+1. **No event-induced variance**: abnormal returns have the same variance on event days as in the estimation window;
+2. **Cross-sectional independence**: abnormal returns of different events are uncorrelated;
+3. **Normality**, or a sample large enough for a central limit theorem.
+
+Assumption 1 fails for most corporate announcements: Session 3 found that the variance of standardized abnormal returns on earnings days is more than ten times its normal level. Assumption 2 fails whenever events share calendar dates and the normal-return model leaves a common component in abnormal returns. Assumption 3 is the subject of Session 5.
+
+## 2. The statistics
+
+Let $CAR_i$ be the CAR of event $i$ over the window, $\hat\sigma^2_{CAR_i} = \boldsymbol\gamma'\hat{\mathbf V}_i\boldsymbol\gamma$ its estimated variance under the null (Session 1, including estimation error), and $SCAR_i = CAR_i / \hat\sigma_{CAR_i}$ the standardized CAR {cite:p}`MikkelsonPartch1988`. Under normality, $SCAR_i$ follows a $t$ distribution with $d_i = L_i - k_i$ degrees of freedom, where $k_i$ is the number of parameters of the normal-return model.
+
+**Cross-sectional $t$** {cite:p}`BrownWarner1985`. A $t$ test on the CARs:
+$$
+t_{CS} = \frac{\overline{CAR}}{s_{CAR}/\sqrt N}, \qquad s^2_{CAR} = \frac{1}{N-1}\sum_i (CAR_i - \overline{CAR})^2 .
+$$
+Robust to event-induced variance; not robust to cross-sectional correlation; gives every event the same weight whatever its volatility.
+
+**Patell** {cite:p}`Patell1976`. Standardize, then use the theoretical variance of a $t$ variable:
+$$
+Z_{P} = \frac{\sum_i SCAR_i}{\sqrt{\sum_i d_i/(d_i - 2)}} \sim N(0, 1).
+$$
+Gives each event a weight inversely proportional to its standard deviation, which increases power when volatilities differ. It assumes that event-day variances equal estimation-window variances, so it over-rejects under event-induced variance.
+
+**Boehmer, Musumeci and Poulsen** {cite:p}`BoehmerMusumeciPoulsen1991`. A cross-sectional $t$ test on the standardized CARs:
+$$
+t_{BMP} = \frac{\overline{SCAR}}{s_{SCAR}/\sqrt N}.
+$$
+Keeps the weighting of the Patell test and the robustness of the cross-sectional variance to event-induced variance. Like the cross-sectional $t$, it is not robust to correlation across events.
+
+**Kolari and Pynnönen** {cite:p}`KolariPynnonen2010`. If the standardized abnormal returns of events on the same day have average pairwise correlation $\bar r$, the variance of $\overline{SCAR}$ is inflated by the factor $1 + (N-1)\bar r$ relative to independence, while the expected cross-sectional variance is deflated by $1 - \bar r$. The adjusted statistic is
+$$
+t_{KP} = t_{BMP}\sqrt{\frac{1 - \bar r}{1 + (N-1)\bar r}},
+$$
+with $\bar r$ estimated from the estimation-window residuals. The derivation assumes a common event day; when event days differ, the calendar-time correlation of residuals overstates the dependence among CARs.
+
+**Crude dependence adjustment** {cite:p}`BrownWarner1980,BrownWarner1985`. Estimate the standard deviation of the average abnormal return from the time series of average residuals in the estimation window, $\overline{AR}_t = \frac1N\sum_i \hat\varepsilon_{it}$:
+$$
+t_{CDA} = \frac{CAAR(\tau_a, \tau_b)}{\sqrt{W}\, \hat\sigma(\overline{AR}_t)}.
+$$
+Any correlation among the events' residuals inflates the variance of $\overline{AR}_t$ and is therefore reflected in the denominator. It is not robust to event-induced variance, and it is exact only when events share calendar dates (with different dates, the estimation-window averages mix different calendar days).
+
+**Clustering by event date.** Treat the events of each calendar day as a cluster and use a cluster-robust standard error for the mean CAR. This allows arbitrary correlation among events on the same day and is robust to event-induced variance, but it needs many distinct event days and ignores correlation between different days.
+
+## 3. Application to the earnings sample
+
+#%% code
+ev, _ = samples.earnings_sample("2016-01-01", "2025-12-31")
+ff = data.load_ff_factors()
+R = data.load_returns(ev["ticker"].unique())
+res = es.run_event_study(ev, R, ff, "market", (-260, -11), (-10, 20))
+
+windows = [(0, 0), (0, 1), (-1, 1), (-10, -2), (2, 20)]
+tests = ["cs", "patell", "bmp", "cda", "clustered"]
+table = pd.concat({str(w): inf.test_table(res, w, tests=tests)[["statistic", "p_value"]] for w in windows}, axis=1)
+table.T.unstack(level=1).round(3)
+
+#%% md
+Read the table column by column.
+
+* **Patell** produces statistics far larger than every other test. This is the signature of event-induced variance: the Patell denominator uses estimation-window variances, which are an order of magnitude too small on announcement days.
+* **Cross-sectional, BMP and date-clustered** statistics agree closely. All three estimate the variance from event-window data. Clustering by date barely changes the cross-sectional result, which indicates that abnormal returns of different firms reporting on the same day are only weakly correlated in this sample.
+* **The crude dependence adjustment** behaves like the Patell test on announcement windows, for the same reason: it uses estimation-window residuals.
+* Windows before and after the announcement show no significant average abnormal return under any robust test.
+
+The tests that are robust to event-induced variance reject the null for $[0, +1]$ at the 5% level, but with modest $t$ statistics: the average earnings reaction is small relative to the dispersion of individual reactions.
+
+## 4. When events share a calendar date
+
+In the earnings sample, events are spread over more than a thousand days. Many questions, however, concern an event that hits every firm on the same day: a regulatory decision, an election, a macroeconomic announcement. Then cross-sectional correlation becomes the dominant concern.
+
+As an example, consider the US tariff announcement made after the close on Wednesday 2 April 2025, whose first trading session was Thursday 3 April. We ask whether the S&P 100 firms suffered abnormal returns *beyond those predicted by their market betas*.
+
+#%% code
+uni = data.load_event_file("sp100_universe")
+uni = uni[uni["ticker"] != "GOOG"]
+R_all = data.load_returns(uni["ticker"].tolist())
+same_day = pd.DataFrame({"ticker": uni["ticker"], "event_date": pd.Timestamp("2025-04-03"), "sector": uni["sector"]})
+res_day = es.run_event_study(same_day, R_all, ff, "market", (-260, -11), (-10, 10))
+print("firms:", res_day["ar"].shape[0])
+inf.test_table(res_day, (0, 1), tests=["cs", "patell", "bmp", "kp", "cda"])
+
+#%% md
+The statistics now disagree sharply, and the pattern shows that **two** assumptions fail at once.
+
+* The **cross-sectional and BMP** tests treat the firms as independent observations. On a single day, though, the firms share every shock that the market model does not remove: sector rotations, the repricing of exposure to trade, changes in the term structure. Their CARs are correlated, and the cross-sectional dispersion understates the uncertainty of the mean.
+* The **Kolari-Pynnönen** adjustment uses the average residual correlation $\bar r$ reported in the table, about 0.04. That looks small, but with $N \approx 100$ it inflates the variance of the mean by $1 + 98 \times 0.04 \approx 4.9$, and the statistic shrinks by more than half.
+* The **crude dependence adjustment** accounts for the correlation, because the time series of the average residual of these firms reflects their co-movement. It nevertheless gives a *larger* statistic than the cross-sectional test. The reason is event-induced variance of a market-wide kind: 3 and 4 April 2025 were among the most volatile days in years, so the estimation-window variance of the portfolio understates its variance on the event days. The Patell test suffers from the same problem, combined with the neglect of correlation, and is the most extreme.
+
+Only the Kolari-Pynnönen statistic is robust to both problems. It still rejects the null at the 5% level, with a much larger p-value than the naive tests suggest.
+
+A transparent equivalent of the crude dependence adjustment is the **portfolio approach**: form one equally weighted portfolio of the firms, estimate its market model, and test its abnormal return like a single security's. Correlation among the firms is then built into the portfolio's residual variance.
+
+#%% code
+port = R_all.mean(axis=1, skipna=True).rename("portfolio").to_frame()
+res_port = es.run_event_study(pd.DataFrame({"ticker": ["portfolio"], "event_date": [pd.Timestamp("2025-04-03")]}),
+                              port, ff, "market", (-260, -11), (-10, 10))
+cp = es.car(res_port, (0, 1)).iloc[0]
+print(f"portfolio CAR[0,1] = {100 * cp['car']:.2f}%, t = {cp['scar']:.2f}, p = {2 * stats.t.sf(abs(cp['scar']), cp['df']):.3f}")
+print(f"mean of firm CARs  = {100 * es.car(res_day, (0, 1))['car'].mean():.2f}%")
+
+#%% md
+The portfolio CAR is close to the mean of the firms' CARs (it differs because the portfolio's beta is estimated directly rather than averaged), and its $t$ statistic is almost identical to the crude dependence adjustment. Both inherit the weakness of using a pre-event variance in a turbulent week. A portfolio test that is also robust to event-induced variance requires a model of the portfolio's variance on the event days, such as the GARCH model with event dummies of Session 9, or a comparison with the distribution of portfolio abnormal returns on other high-volatility days.
+
+The same-day example also illustrates an issue of interpretation. The market model removes the part of each firm's return explained by the market's fall. For an event that moves the whole market, the *market-wide* effect is absorbed into $\beta_i R_{mt}$ and the abnormal returns measure only differences in exposure relative to beta. Whether that is the quantity of interest depends on the question. Session 10 studies market-wide reactions with a different counterfactual, and Session 12 compares more and less exposed firms with difference-in-differences.
+
+## 5. Visualizing what the denominators assume
+
+The next figure plots, for the earnings sample, the standard error of CAAR$[0, +1]$ implied by each approach.
+
+#%% code
+c = es.car(res, (0, 1))
+N = len(c)
+se = pd.Series({
+    "Patell (estimation-window variances)": np.sqrt(np.sum(c["var_car"])) / N,
+    "crude dependence (estimation window)": abs(c["car"].mean() / inf.crude_dependence(res, (0, 1))["statistic"]),
+    "cross-sectional": c["car"].std(ddof=1) / np.sqrt(N),
+    "clustered by event date": abs(c["car"].mean() / inf.date_clustered_t(res, (0, 1))["statistic"]),
+}) * 100
+fig, ax = plt.subplots(figsize=(8, 3))
+ax.barh(se.index, se.values, color=[plotting.ORANGE, plotting.ORANGE, plotting.BLUE, plotting.BLUE])
+ax.set(xlabel="standard error of CAAR[0,1] (percentage points)", title="Standard errors implied by each test")
+plt.show()
+
+#%% md
+## 6. Several windows and several tests
+
+Reporting five windows and five tests produces 25 statistics. Under the null, about one in twenty of them would reject at the 5% level by chance. Two practices keep inference honest.
+
+1. **Pre-specify a primary window** and test it first; treat other windows as descriptive.
+2. **Adjust for multiplicity** when several hypotheses are tested together. The Holm procedure controls the family-wise error rate and is uniformly more powerful than the Bonferroni correction: order the $m$ p-values, and reject the $k$-th smallest if $p_{(j)} \le \alpha/(m - j + 1)$ for all $j \le k$.
+
+#%% code
+from statsmodels.stats.multitest import multipletests
+p = table.xs("p_value", axis=1, level=1).loc["Cross-sectional t"]
+reject, p_holm, _, _ = multipletests(p, alpha=0.05, method="holm")
+pd.DataFrame({"p": p, "Holm-adjusted p": p_holm, "reject at 5%": reject})
+
+#%% md
+After the Holm adjustment, $[0, 0]$ and $[-1, +1]$ still reject at 5%, while $[0, +1]$ narrowly does not. With a pre-specified primary window, that window would be tested at the 5% level without adjustment; selecting the "best" window after seeing all five would not be legitimate.
+
+## 7. Recommendations
+
+1. For announcements that are spread over many calendar days, report the **BMP** test as the primary statistic and the **cross-sectional $t$** and **date-clustered $t$** as robustness checks. Do not rely on the Patell test or the crude dependence adjustment when event-induced variance is likely.
+2. When events share calendar dates, account for correlation with the **Kolari-Pynnönen** adjustment (which also keeps the robustness of BMP to event-induced variance), and report the estimated correlation. The **crude dependence adjustment** and the **portfolio approach** account for correlation but not for event-induced variance; use them when the event days are not unusually volatile, or combine them with an event-day variance model.
+3. When events partially overlap, cluster by date and check that the conclusions do not depend on the busiest days.
+4. Pre-specify the primary window and adjust for multiplicity when several hypotheses are tested together.
+5. Session 6 measures the size and power of these tests by simulation on real returns, which turns these recommendations into numbers.
+
+## Exercises
+
+:::{exercise} Kolari-Pynnönen by hand
+:label: ex-4-1
+For the same-day sample, compute the average pairwise correlation of the estimation-window residuals with `pandas.DataFrame.corr`, and reproduce $t_{KP}$ from $t_{BMP}$. How large would $\bar r$ have to be for $t_{KP}$ to equal half of $t_{BMP}$ with $N = 100$?
+:::
+
+:::{solution} ex-4-1
+:class: dropdown
+```python
+E = pd.DataFrame(res_day["est_resid"].T, index=pd.DatetimeIndex(res_day["dates_est"][0]))
+C = E.corr().to_numpy()
+r_bar = C[np.triu_indices_from(C, 1)].mean()
+t_bmp = inf.bmp(res_day, (0, 1))["statistic"]
+print(r_bar, t_bmp * np.sqrt((1 - r_bar) / (1 + (len(C) - 1) * r_bar)))
+```
+Setting $(1 - r)/(1 + 99r) = 1/4$ gives $r = 3/103 \approx 0.029$. A residual correlation of about 3% halves the statistic: correlation matters enormously for same-day events.
+:::
+
+:::{exercise} Sector clusters
+:label: ex-4-2
+In the earnings sample, restrict attention to the Financials sector, where banks report on the same few days each quarter. Compare the cross-sectional and date-clustered statistics for $[0, +1]$ with those of the full sample.
+:::
+
+:::{solution} ex-4-2
+:class: dropdown
+```python
+fin = es.subset(res, (res["events"]["sector"] == "Financials").to_numpy())
+inf.test_table(fin, (0, 1), tests=["cs", "bmp", "clustered"])
+```
+Banks announce together and share industry news, so clustering by date matters more than in the full sample.
+:::
+
+:::{exercise} Patell under the null
+:label: ex-4-3
+Compute the Patell statistic for the pre-event window $[-10, -2]$ and for the post-event window $[2, 20]$. Is the Patell test misleading outside announcement days? What does this tell you about the source of its problems?
+:::
+
+:::{solution} ex-4-3
+:class: dropdown
+On days without news the event-window variance is close to the estimation-window variance, so the Patell test behaves like the other tests. Its problem on announcement days is event-induced variance, not the standardization itself.
+:::

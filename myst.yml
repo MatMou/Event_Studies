@@ -1,0 +1,73 @@
+# MyST configuration: Event Studies in Finance and Economics
+version: 1
+
+project:
+  id: event-studies-finance-economics
+  title: Event Studies in Finance and Economics
+  subtitle: Design, estimation and inference, with reproducible Python
+  description: A graduate course on event-study methodology, built on real data and a tested Python toolkit.
+  authors:
+    - name: Mathis Mourey
+      affiliations:
+        - The Hague University of Applied Sciences
+  keywords:
+    - event studies
+    - abnormal returns
+    - financial econometrics
+    - difference-in-differences
+    - Python
+  github: https://github.com/MatMou/Event_Studies
+  license: MIT
+  open_access: true
+  bibliography:
+    - references.bib
+  numbering:
+    headings: false
+    equation: true
+    figure: true
+    table: true
+  jupyter: false
+  toc:
+    - file: intro.md
+    - file: syllabus.md
+    - title: "Part I: Foundations"
+      children:
+        - file: sessions/01_foundations.ipynb
+        - file: sessions/02_normal_return_models.ipynb
+        - file: sessions/03_samples_and_aggregation.ipynb
+    - title: "Part II: Statistical inference"
+      children:
+        - file: sessions/04_parametric_tests.ipynb
+        - file: sessions/05_nonparametric_tests.ipynb
+        - file: sessions/06_size_and_power.ipynb
+    - title: "Part III: Explaining and extending abnormal returns"
+      children:
+        - file: sessions/07_cross_sectional_analysis.ipynb
+        - file: sessions/08_long_horizon.ipynb
+        - file: sessions/09_single_asset_garch.ipynb
+        - file: sessions/10_timing_intraday_multimarket.ipynb
+        - file: sessions/11_anticipation_confounding_selection.ipynb
+    - title: "Part IV: Other outcomes and other counterfactuals"
+      children:
+        - file: sessions/12_difference_in_differences.ipynb
+        - file: sessions/13_fixed_income_credit.ipynb
+    - title: "Part V: Capstone"
+      children:
+        - file: sessions/14_capstone_chatgpt.ipynb
+    - title: Appendices
+      children:
+        - file: appendix/toolkit.md
+        - file: appendix/data.md
+        - file: appendix/reporting_checklist.md
+
+site:
+  title: Event Studies in Finance and Economics
+  template: book-theme
+  nav:
+    - title: OpenModules
+      url: https://matmou.github.io/OpenModules
+  actions:
+    - title: Source on GitHub
+      url: https://github.com/MatMou/Event_Studies
+  options:
+    folders: true

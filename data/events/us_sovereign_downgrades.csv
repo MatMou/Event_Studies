@@ -1,0 +1,8 @@
+# Downgrades of the United States' long-term sovereign rating. All three were announced after the US close,
+# so the first trading session that can react is the next one.
+# Sources: S&P Global Ratings press release of 5 Aug 2011 (Friday evening); Fitch Ratings press release of
+# 1 Aug 2023 (after the close); Moody's Ratings press release of 16 May 2025 (Friday, after the close).
+timestamp,agency,from_rating,to_rating
+2011-08-05 20:00,S&P,AAA,AA+
+2023-08-01 17:00,Fitch,AAA,AA+
+2025-05-16 16:30,Moody's,Aaa,Aa1

@@ -1,0 +1,187 @@
+#%% md
+# Session 6. Size and power: a simulation laboratory
+
+Sessions 4 and 5 argued from assumptions: this test is robust to that problem, that test is not. This session measures the consequences. Following {cite:t}`BrownWarner1980,BrownWarner1985`, we draw thousands of pseudo-events at random from the actual returns of S&P 100 firms, so that the true abnormal return is zero, and record how often each test rejects. We then add known abnormal returns and measure power.
+
+**Learning objectives.**
+
+1. Design a Brown-Warner simulation with real returns and interpret its Monte Carlo error.
+2. Measure the size of each test under three conditions: independent events, event-induced variance, and a common event day.
+3. Compare the power of tests that have correct size.
+4. Turn the results into a defensible choice of test for a given sample.
+
+**Key readings.** {cite:t}`BrownWarner1985`; {cite:t}`BoehmerMusumeciPoulsen1991`; {cite:t}`Corrado1989`; {cite:t}`KolariPynnonen2010,KolariPynnonen2011`.
+
+#%% code
+import sys, pathlib, warnings
+ROOT = next(p for p in [pathlib.Path.cwd(), *pathlib.Path.cwd().parents] if (p / "eventstudy").is_dir())
+sys.path.insert(0, str(ROOT))
+warnings.filterwarnings("ignore", category=FutureWarning)
+
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import eventstudy as es
+from eventstudy import data, simulate, plotting
+
+plotting.set_style()
+pd.options.display.float_format = "{:.3f}".format
+
+#%% md
+## 1. Design
+
+* **Population.** Daily total returns of the current S&P 100 members from 2015 to 2026 (one share class per firm) and the CRSP value-weighted market return.
+* **Pseudo-events.** Each trial draws $N = 50$ firm-days at random, requiring complete data over the estimation window $[-260, -11]$ and the event window $[-10, +10]$. Abnormal returns come from the market model.
+* **Statistic.** Each test is applied to the two-day window $[0, +1]$ at the 5% level, two-sided.
+* **Scenarios.**
+  1. *Random dates*: events fall on different days; no effect.
+  2. *Event-induced variance*: as in 1, but the abnormal returns on days 0 and +1 are scaled by $\sqrt{4}$, so their variance is four times its normal level while their mean stays zero. Session 3 found a variance ratio above ten for earnings announcements, so this is a moderate case.
+  3. *Common event day*: all 50 firms share one randomly drawn day; no effect.
+  4. *Power*: as in 1 or 2, with an abnormal return of 0.25%, 0.5%, 1% or 2% added on each of the two days.
+
+The Monte Carlo standard error of a rejection rate $\hat p$ estimated from $M$ trials is $\sqrt{\hat p(1-\hat p)/M}$: about 0.5 percentage points for $\hat p = 0.05$ and $M = 2{,}000$. A test is well specified if its rejection rate is within about two standard errors of 5%.
+
+The simulations take a few minutes. Results are saved to `data/cache`, and later runs of the notebook reuse them unless `RERUN = True`.
+
+#%% code
+uni = data.load_event_file("sp100_universe")
+uni = uni[uni["ticker"] != "GOOG"]
+R = data.load_returns(uni["ticker"].tolist())
+ff = data.load_ff_factors()
+panel = simulate.prepare_panel(R, ff["mkt"])
+
+RERUN = False
+TRIALS, N, WINDOW = 2000, 50, (0, 1)
+cache = data.CACHE_DIR / "simulation_results.csv"
+
+def run_all():
+    rows = []
+    for name, kw in [("random dates", {}), ("event-induced variance x4", {"var_mult": 4.0}),
+                     ("common event day", {"same_day": True})]:
+        out = simulate.rejection_rates(panel, N, TRIALS, WINDOW, seed=11, **kw)
+        rows.append(out.assign(scenario=name, effect=0.0))
+    for vm in [1.0, 4.0]:
+        for eff in [0.0025, 0.005, 0.01, 0.02]:
+            out = simulate.rejection_rates(panel, N, 500, WINDOW, effect=eff, var_mult=vm, seed=12)
+            rows.append(out.assign(scenario=f"power, variance x{vm:g}", effect=eff))
+    return pd.concat(rows).reset_index()
+
+if cache.exists() and not RERUN:
+    sim = pd.read_csv(cache)
+else:
+    sim = run_all()
+    sim.to_csv(cache, index=False)
+labels = {"cs": "cross-sectional t", "patell": "Patell", "bmp": "BMP", "kp": "Kolari-Pynnönen BMP",
+          "cda": "crude dependence", "sign": "sign", "gsign": "generalized sign", "rank": "Corrado rank", "grank": "GRANK"}
+sim["test"] = sim["test"].map(labels)
+
+#%% md
+## 2. Size
+
+#%% code
+size = sim[sim["effect"] == 0].pivot_table(index="test", columns="scenario", values="rejection_rate", sort=False)
+size = size[["random dates", "event-induced variance x4", "common event day"]]
+size.style.format("{:.3f}").background_gradient(cmap="Oranges", vmin=0.05, vmax=0.25)
+
+#%% code
+fig, ax = plt.subplots(figsize=(10, 4.2))
+x = np.arange(len(size))
+for k, (col, c) in enumerate(zip(size.columns, [plotting.BLUE, plotting.ORANGE, plotting.GREEN])):
+    ax.bar(x + (k - 1) * 0.27, size[col], width=0.27, color=c, label=col)
+ax.axhline(0.05, color="0.2", ls="--", lw=1)
+ax.axhspan(0.05 - 2 * 0.0049, 0.05 + 2 * 0.0049, color="0.8", alpha=0.6, label="5% ± 2 MC s.e.")
+ax.set_xticks(x); ax.set_xticklabels(size.index, rotation=30, ha="right")
+ax.set(ylabel="rejection rate under the null", title=f"Size at the 5% level, N = {N}, window {WINDOW}")
+ax.legend(ncol=2)
+plt.show()
+
+#%% md
+**Random dates.** When events fall on different days and the event has no effect on variance, most tests reject close to 5% of the time. Real returns are fat-tailed, but with 50 events the cross-sectional means are close enough to normal. Three deviations are worth noting. The Patell test rejects slightly too often even here, because real returns are more volatile on some days than the estimation-window variance implies (volatility clusters). The sign test is slightly conservative. The Kolari-Pynnönen adjustment rejects far less than 5%: with dispersed event days, the calendar-time correlation of estimation-window residuals does not describe the (much weaker) dependence among the CARs, so the adjustment is unnecessary and over-corrects.
+
+**Event-induced variance.** The same pseudo-events are used in the first two scenarios, and the cross-sectional $t$, BMP, the sign tests and GRANK do not depend on the scale of event-window abnormal returns, so their rejection rates in the two columns are identical. Tests whose denominators come from the estimation window (Patell, crude dependence and the Corrado rank test) reject far too often: they mistake the larger dispersion of event-day returns for a shift in their mean.
+
+**Common event day.** When all firms share the event day, the cross-sectional $t$, BMP and the sign tests over-reject, because the abnormal returns of firms on the same day are correlated even after removing the market. The tests that measure dispersion from the time series of portfolio-level quantities (crude dependence, rank, GRANK) and the Kolari-Pynnönen adjustment stay close to the nominal level.
+
+Only the Kolari-Pynnönen adjusted BMP and GRANK stay reasonably close to 5% in all three scenarios: the former is conservative when event days are dispersed, the latter slightly liberal when they coincide. These two tests were designed for exactly this combination of problems {cite:p}`KolariPynnonen2010,KolariPynnonen2011`.
+
+## 3. Power
+
+Power is only comparable among tests with correct size; a test that over-rejects under the null looks "powerful" for the wrong reason. We therefore compare power for the tests that were well specified in the relevant size scenario.
+
+#%% code
+pw = sim[sim["scenario"].str.startswith("power")]
+null = sim[sim["effect"] == 0].set_index(["scenario", "test"])["rejection_rate"]
+keep_1 = ["cross-sectional t", "Patell", "BMP", "generalized sign", "Corrado rank", "GRANK"]
+keep_4 = ["cross-sectional t", "BMP", "Kolari-Pynnönen BMP", "generalized sign", "GRANK"]
+colour = dict(zip(["cross-sectional t", "Patell", "BMP", "Kolari-Pynnönen BMP", "generalized sign", "Corrado rank", "GRANK"],
+                  plotting.PALETTE))
+fig, axes = plt.subplots(1, 2, figsize=(11, 4), sharey=True)
+for ax, (scen, base, keep, title) in zip(axes, [
+        ("power, variance x1", "random dates", keep_1, "A. No event-induced variance"),
+        ("power, variance x4", "event-induced variance x4", keep_4, "B. Event-day variance x4")]):
+    for t in keep:
+        d = pw[(pw["scenario"] == scen) & (pw["test"] == t)].sort_values("effect")
+        y0 = null.loc[(base, t)]                     # size from the matching null scenario
+        ax.plot([0] + list(d["effect"] * 100), [y0] + list(d["rejection_rate"]), marker="o", ms=4,
+                color=colour[t], label=t)
+    ax.axhline(0.05, color="0.4", ls=":", lw=1)
+    ax.set(title=title, xlabel="abnormal return added on each of days 0 and +1 (%)")
+    ax.legend(fontsize=8)
+axes[0].set_ylabel("rejection rate")
+fig.tight_layout(); plt.show()
+
+pw.pivot_table(index="test", columns=["scenario", "effect"], values="rejection_rate", sort=False).round(2)
+
+#%% md
+Four regularities appear.
+
+* **Rank-based tests are the most powerful here.** With fat-tailed returns, ranks discard information that is mostly noise, which is the main argument of {cite:t}`Corrado1989`. GRANK keeps this advantage while remaining well specified under event-induced variance.
+* **Standardization pays.** BMP, which weights events inversely to their volatility, has more power than the cross-sectional $t$ because S&P 100 firms differ in volatility.
+* **Robustness to correlation has a price when it is not needed.** The Kolari-Pynnönen adjustment, applied to events on different days, sacrifices much of the power of BMP.
+* **Event-induced variance costs power.** In this design the event-day abnormal return is multiplied by two before the effect is added, so for any test whose statistic does not depend on the scale of returns, an effect $e$ with four times the variance is exactly as hard to detect as an effect $e/2$ without. This is unavoidable: the event makes returns noisier.
+
+For a sample of 50 events with no event-induced variance, an average abnormal return of 0.25% per day over two days is detected by the better tests about half the time, and 0.5% per day almost always. Power grows roughly with $\sqrt N$, so the earnings sample of almost 4,000 events can detect much smaller average effects.
+
+## 4. Choosing a test
+
+| Sample characteristic | Recommended primary test | Robustness checks |
+|---|---|---|
+| Event days spread out; event-induced variance likely (most corporate events) | BMP or GRANK | cross-sectional $t$ clustered by date, generalized sign |
+| Common or heavily overlapping event days | Kolari-Pynnönen BMP, or GRANK | portfolio approach with event-day variance model |
+| Small sample (fewer than about 30 events) | GRANK, exact generalized sign test | BMP |
+| Very large sample, dispersed dates | cross-sectional $t$ with standard errors clustered by date | BMP |
+
+## Exercises
+
+:::{exercise} Smaller samples
+:label: ex-6-1
+Repeat the size scenario with random dates for $N = 10$ (use 1,000 trials). Which tests lose their nominal size, and why?
+:::
+
+:::{solution} ex-6-1
+:class: dropdown
+```python
+simulate.rejection_rates(panel, 10, 1000, WINDOW, seed=21)
+```
+With ten events the cross-sectional distribution of abnormal returns is far from normal, so tests that rely on a $t$ or normal approximation can deviate from 5%; the exact sign tests remain valid but have little power.
+:::
+
+:::{exercise} One-day versus two-day windows
+:label: ex-6-2
+Measure the power of BMP and GRANK when an abnormal return of 1% occurs on day 0 only, but the test uses the window $[0, +1]$, $[-1, +1]$ or $[-5, +5]$. Quantify the cost of a window that is wider than the reaction.
+:::
+
+:::{solution} ex-6-2
+:class: dropdown
+Use `simulate.fast_market_model(panel, draws, effect=0.01, effect_days=(0, 0))` inside a loop over trials and apply `inf.bmp` and `inf.grank` to each window. Adding days without any effect adds noise without signal: the variance of the CAR grows linearly with the window length while its mean is fixed, so power falls quickly for windows wider than the reaction.
+:::
+
+:::{exercise} Clustering within an industry
+:label: ex-6-3
+Modify the common-event-day scenario so that the events are drawn from firms in a single sector: restrict `R` to the Information Technology firms before calling `prepare_panel`, and use $N = 10$. Compare with $N = 10$ firms drawn from the whole index. How do the rejection rates of the cross-sectional $t$ and BMP change? What does this imply for industry-wide events such as a regulatory decision?
+:::
+
+:::{solution} ex-6-3
+:class: dropdown
+Firms in the same industry share more of the variation that the market model leaves in their residuals, so the correlation among their abnormal returns on a common day is larger. The cross-sectional $t$ and BMP over-reject much more than in the diversified sample. Industry-wide events require tests that account for correlation, or a normal-return model with an industry factor.
+:::

@@ -1,0 +1,219 @@
+#%% md
+# Session 5. Nonparametric test statistics
+
+Parametric tests rely on the mean and variance of abnormal returns. Daily returns have fat tails and are skewed, so a few extreme observations can drive a mean and its standard error. Nonparametric tests replace returns by their signs or ranks, which are unaffected by the size of extreme observations. This session derives the sign, generalized sign, rank and generalized rank tests, implements them on the earnings sample, and compares them with the parametric tests of Session 4.
+
+**Learning objectives.**
+
+1. Describe the departures from normality of daily abnormal returns and their consequences for parametric tests.
+2. Explain why the share of positive abnormal returns is below one half under the null, and how the generalized sign test corrects for it.
+3. Derive the rank test of Corrado and its multi-day version.
+4. Explain how the generalized rank test of Kolari and Pynnönen combines standardization, robustness to event-induced variance and robustness to correlation.
+5. Choose between parametric and nonparametric tests, and interpret disagreements between them.
+
+**Key readings.** {cite:t}`Corrado1989`; {cite:t}`CorradoZivney1992`; {cite:t}`Cowan1992`; {cite:t}`KolariPynnonen2011`; {cite:t}`Corrado2011`.
+
+#%% code
+import sys, pathlib, warnings
+ROOT = next(p for p in [pathlib.Path.cwd(), *pathlib.Path.cwd().parents] if (p / "eventstudy").is_dir())
+sys.path.insert(0, str(ROOT))
+warnings.filterwarnings("ignore", category=FutureWarning)
+
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+from scipy import stats
+import eventstudy as es
+from eventstudy import data, samples, plotting, inference as inf
+
+plotting.set_style()
+pd.options.display.float_format = "{:.4f}".format
+
+ev, _ = samples.earnings_sample("2016-01-01", "2025-12-31")
+ff = data.load_ff_factors()
+R = data.load_returns(ev["ticker"].unique())
+res = es.run_event_study(ev, R, ff, "market", (-260, -11), (-10, 20))
+
+#%% md
+## 1. How abnormal returns depart from normality
+
+We pool the standardized estimation-window residuals of all events: these are abnormal returns on ordinary days, when the null hypothesis holds by construction.
+
+#%% code
+z = (res["est_resid"] / res["sigma"][:, None]).ravel()
+z = z[~np.isnan(z)]
+share_pos = np.nanmean(res["est_resid"] > 0, axis=1, where=~np.isnan(res["est_resid"]))
+print(f"pooled standardized residuals: n = {z.size:,}")
+print(f"  skewness {stats.skew(z):.2f}, excess kurtosis {stats.kurtosis(z):.1f}")
+print(f"  share beyond 3 sd: {np.mean(np.abs(z) > 3):.3%} (normal: 0.270%)")
+print(f"share of positive residuals per event: mean {share_pos.mean():.3f}, 5th-95th percentile {np.percentile(share_pos, 5):.3f}-{np.percentile(share_pos, 95):.3f}")
+
+fig, axes = plt.subplots(1, 2, figsize=(11, 3.8))
+ax = axes[0]
+ax.hist(z, bins=200, range=(-8, 8), density=True, color=plotting.SKY, label="residuals")
+g = np.linspace(-8, 8, 400)
+ax.plot(g, stats.norm.pdf(g), color=plotting.ORANGE, lw=1.5, label="N(0,1)")
+ax.set(yscale="log", ylim=(1e-5, 1), title="A. Standardized residuals (log scale)", xlabel="z")
+ax.legend()
+ax = axes[1]
+ax.hist(share_pos, bins=40, color=plotting.BLUE)
+ax.axvline(0.5, color="0.3", ls="--")
+ax.set(title="B. Share of positive residuals per event", xlabel="share")
+fig.tight_layout(); plt.show()
+
+#%% md
+Two facts stand out. Residuals have far more extreme observations than a normal distribution (panel A, plotted on a log scale). And the share of positive residuals is **below one half**: a distribution with zero mean and positive skewness has its median below zero, because a few large positive values balance many small negative ones. A sign test that assumes a probability of one half for a positive abnormal return is therefore biased toward finding "too few" positive reactions under the null. The bias is small per event but grows with the number of events.
+
+With almost 4,000 events, the central limit theorem makes the cross-sectional mean approximately normal despite the fat tails. Nonparametric tests matter most in small samples and in samples dominated by a few extreme observations.
+
+## 2. Sign tests
+
+**Sign test.** Let $N^+$ be the number of events with a positive CAR. Under the null that a positive CAR has probability $1/2$, $N^+ \sim \text{Binomial}(N, 1/2)$; the exact binomial p-value is used for small $N$, and $z = (N^+ - N/2)/\sqrt{N/4}$ for large $N$.
+
+**Generalized sign test** {cite:p}`Cowan1992`. Replace $1/2$ by the share of positive residuals in the estimation windows,
+$$
+\hat p = \frac1N \sum_{i=1}^N \frac{1}{L_i}\sum_{t \in \text{est}_i} \mathbf 1\{\hat\varepsilon_{it} > 0\}, \qquad
+z_{GS} = \frac{N^+ - N\hat p}{\sqrt{N\hat p(1-\hat p)}}.
+$$
+Both tests ignore the magnitude of abnormal returns, which makes them immune to outliers, and both assume independence across events.
+
+## 3. Rank tests
+
+**Rank test** {cite:p}`Corrado1989,CorradoZivney1992`. For each event, rank the $T_i = L_i + W$ abnormal returns of the estimation and event windows together, and scale the ranks to
+$$
+U_{it} = \frac{\text{rank}(AR_{it})}{T_i + 1} - \frac12 ,
+$$
+which have mean zero and the same distribution for every day under the null. Average them across events for each relative day, $\bar U_t$, and estimate their standard deviation from all days, $S_U = \sqrt{\frac1T \sum_t \bar U_t^2}$. For a window of $W'$ days {cite:p}`Cowan1992`,
+$$
+z_{R} = \frac{\sum_{t = \tau_a}^{\tau_b} \bar U_t}{\sqrt{W'}\, S_U}.
+$$
+Because $S_U$ is computed from averages across events, correlation among events aligned on the same relative day is reflected in it. The test is not robust to event-induced variance: a more volatile event day pushes ranks toward both extremes.
+
+**Generalized rank test, GRANK** {cite:p}`KolariPynnonen2011`. It addresses event-induced variance in three steps:
+
+1. standardize the estimation-window residuals by $\hat\sigma_i$ and the event-window CAR by its standard deviation, giving $SCAR_i$;
+2. re-standardize the CARs by their cross-sectional standard deviation, $SCAR^*_i = SCAR_i / s_{SCAR}$, which removes the inflation caused by event-induced variance, as in the BMP test;
+3. treat $SCAR^*_i$ as a single "day 0" observation appended to the $L_i$ standardized residuals of the estimation window, and rank the $L_i + 1$ values.
+
+With $U_{it}$ the scaled ranks, $\bar U_t$ their average across events, $T = L + 1$ and $S_{\bar U}^2 = \frac1T\sum_t \frac{n_t}{N}\bar U_t^2$,
+$$
+Z = \frac{\bar U_0}{S_{\bar U}}, \qquad t_{GRANK} = Z\sqrt{\frac{T-2}{T-1-Z^2}} \sim t(T-2).
+$$
+
+Note that step 1 alone would not change anything: dividing a firm's residuals by a constant does not change their ranks. The generalization comes from step 2 and from collapsing the event window into one observation.
+
+## 4. Application to the earnings sample
+
+#%% code
+windows = [(0, 0), (0, 1), (-1, 1), (-10, -2), (2, 20)]
+tests = ["cs", "bmp", "sign", "gsign", "rank", "grank"]
+tab = pd.concat({str(w): inf.test_table(res, w, tests=tests)[["statistic", "p_value"]] for w in windows}, axis=1)
+tab.T.unstack(level=1).round(3)
+
+#%% code
+g = inf.generalized_sign(res, (0, 1))
+print(f"[0,+1]: {g['n_positive']} of {g['n']} CARs are positive ({g['n_positive'] / g['n']:.1%}); "
+      f"p_hat from the estimation windows = {g['p_hat']:.3f}")
+
+#%% md
+For the two- and three-day windows, the sign tests reject the null more strongly than the mean-based tests: about 52% of the CARs over $[0, +1]$ are positive, against an expected share below one half. The generalized sign test, which uses the correct null share $\hat p \approx 0.495$, gives a larger statistic than the simple sign test, as it should when $\hat p < 0.5$ and the observed share exceeds one half. On $\tau = 0$ alone the sign tests are weaker: the share of positive one-day abnormal returns is closer to one half, while the mean is pulled up by a minority of large positive reactions.
+
+The **rank test** is the least conclusive for $[0, +1]$. This is the expected consequence of event-induced variance: on announcement days the ranks spread toward both extremes, which raises the variance of the average rank on those days without shifting its mean much. **GRANK**, which removes event-induced variance before ranking, rejects clearly for every announcement window.
+
+Outside the announcement windows, the rank test rejects for $[2, 20]$ at the 5% level while no other test does. With 30 statistics in the table, one rejection at 5% is about what chance alone produces (Session 4, Section 6). The other tests, GRANK included, point to a small and insignificant negative drift after announcements.
+
+### 4.1 Detecting direction in subsamples
+
+Rank and sign tests are designed to detect a consistent direction. They are particularly informative when the parametric and nonparametric tests disagree, which we illustrate by splitting the sample by the sign of the surprise.
+
+#%% code
+rows = {}
+for lab, mask in [("above consensus", res["events"]["sue"] > 0), ("below consensus", res["events"]["sue"] < 0)]:
+    sub = es.subset(res, mask.to_numpy())
+    rows[lab] = inf.test_table(sub, (0, 1), tests=["cs", "bmp", "gsign", "grank"])["statistic"]
+pd.DataFrame(rows).round(2)
+
+#%% md
+In both subsamples every test agrees on the direction, with very large statistics. The surprise splits the sample into good and bad news; within each group, reactions are consistent enough for any test to detect them.
+
+## 5. When events share a calendar date
+
+We return to the same-day example of Session 4: the S&P 100 firms on 3 April 2025.
+
+#%% code
+uni = data.load_event_file("sp100_universe")
+uni = uni[uni["ticker"] != "GOOG"]
+R_all = data.load_returns(uni["ticker"].tolist())
+same_day = pd.DataFrame({"ticker": uni["ticker"], "event_date": pd.Timestamp("2025-04-03")})
+res_day = es.run_event_study(same_day, R_all, ff, "market", (-260, -11), (-10, 10))
+inf.test_table(res_day, (0, 1), tests=["cs", "bmp", "kp", "sign", "gsign", "rank", "grank"])[["statistic", "p_value", "distribution"]]
+
+#%% md
+The sign tests treat the firms as independent and reject the null with high confidence, like the cross-sectional $t$. The rank tests behave differently. Because every firm has the same calendar days, each $\bar U_t$ averages ranks from the same day, and the correlation among firms raises $S_U$. GRANK is, in addition, robust to the event-induced variance of that turbulent week. Its conclusion is close to that of the Kolari-Pynnönen adjusted BMP test of Session 4. Robustness to cross-correlation is the main practical advantage of the rank tests over the sign tests {cite:p}`KolariPynnonen2011`.
+
+## 6. Which test, when?
+
+| Feature of the sample | Sign | Generalized sign | Rank | GRANK |
+|---|---|---|---|---|
+| Fat tails, outliers | robust | robust | robust | robust |
+| Skewness of daily returns | biased | corrected | robust | robust |
+| Event-induced variance | robust | robust | **not robust** | robust |
+| Correlation, common event day | **not robust** | **not robust** | robust | robust |
+| Small samples | exact binomial | approximately exact | approximate | approximate |
+
+**Interpreting disagreements.**
+
+* *Parametric tests reject, nonparametric tests do not*: a few large reactions may drive the mean. Inspect the distribution of CARs (panel D of the four-panel figure) and the most influential events.
+* *Nonparametric tests reject, parametric tests do not*: most events move in the same direction, but the mean is diluted by large reactions of the opposite sign or by high-volatility events.
+* *Rank test does not reject, GRANK does*: event-induced variance, as in the earnings sample.
+
+A sound default is to report the BMP test (or its Kolari-Pynnönen adjustment when events cluster) together with GRANK, and the generalized sign test as a description of how widespread the reaction is.
+
+## Exercises
+
+:::{exercise} Exact sign test in a small sample
+:label: ex-5-1
+Draw 20 events at random from the earnings sample (fix a seed). Compute the sign test with the exact binomial p-value and with the normal approximation, and the generalized sign test. How different are the p-values?
+:::
+
+:::{solution} ex-5-1
+:class: dropdown
+```python
+rng = np.random.default_rng(1)
+small = es.subset(res, np.isin(np.arange(res["ar"].shape[0]), rng.choice(res["ar"].shape[0], 20, replace=False)))
+s = inf.sign_test(small, (0, 1)); g = inf.generalized_sign(small, (0, 1))
+print(s["p_value"], 2 * stats.norm.sf(abs(s["statistic"])), g["p_value"], g["p_normal"])
+```
+With 20 events the binomial distribution is discrete and the normal approximation can differ noticeably from the exact p-value, particularly in the tails.
+:::
+
+:::{exercise} Ranks and scaling
+:label: ex-5-2
+Verify numerically that dividing every residual of an event by its $\hat\sigma_i$ leaves its ranks unchanged. Then explain which step of GRANK makes it differ from the Corrado rank test.
+:::
+
+:::{solution} ex-5-2
+:class: dropdown
+```python
+i = 0
+x = np.concatenate([res["est_resid"][i], res["ar"][i]])
+print(np.array_equal(stats.rankdata(x), stats.rankdata(x / res["sigma"][i])))
+```
+Ranks are invariant to multiplication by a positive constant. GRANK differs because it (i) re-standardizes the event-window CARs by their cross-sectional dispersion, which changes their position relative to the estimation-window residuals when event-day variance is high, and (ii) ranks the cumulated window as a single observation.
+:::
+
+:::{exercise} Outliers
+:label: ex-5-3
+Add an abnormal return of $+40\%$ on $\tau = 0$ to five randomly chosen events (simulating data errors), and recompute the cross-sectional $t$, the BMP, the generalized sign and the GRANK statistics for $[0, +1]$. Which tests move most?
+:::
+
+:::{solution} ex-5-3
+:class: dropdown
+```python
+bad = dict(res); bad["ar"] = res["ar"].copy()
+idx = np.random.default_rng(2).choice(bad["ar"].shape[0], 5, replace=False)
+bad["ar"][idx, list(res["taus_evt"]).index(0)] += 0.40
+inf.test_table(bad, (0, 1), tests=["cs", "bmp", "gsign", "grank"])
+```
+The mean-based tests move: a few extreme values shift the mean and inflate the standard deviation. The sign test changes only if the sign of a CAR flips; the rank-based GRANK changes little because a rank is bounded.
+:::

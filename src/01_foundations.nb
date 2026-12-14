@@ -1,0 +1,325 @@
+#%% md
+# Session 1. Foundations and research design
+
+An event study measures how the value of a security changes when new information about it reaches the market. The method compares the return realized around the event with the return that would have been expected without the event. This session builds that comparison from first principles and applies it to one announcement, so that every quantity can be inspected before we aggregate across many events in Session 3.
+
+**Learning objectives.** After this session you should be able to:
+
+1. state the question an event study answers and the assumptions under which the answer measures a change in value;
+2. define the estimation window, the event window and event time $\tau$, and explain the role of the gap between the windows;
+3. derive the abnormal return of the market model and its variance, including the estimation error of the model's parameters;
+4. identify event day zero from the time stamp of an announcement and the trading calendar;
+5. compute and test a cumulative abnormal return for a single announcement.
+
+**Key readings.** {cite:t}`MacKinlay1997`; {cite:t}`CampbellLoMacKinlay1997`, chapter 4; {cite:t}`KothariWarner2007`.
+
+#%% code
+# Setup: locate the repository so that the course toolkit can be imported
+import sys, pathlib, warnings
+ROOT = next(p for p in [pathlib.Path.cwd(), *pathlib.Path.cwd().parents] if (p / "eventstudy").is_dir())
+sys.path.insert(0, str(ROOT))
+warnings.filterwarnings("ignore", category=FutureWarning)
+
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import eventstudy as es
+from eventstudy import data, timing, plotting
+
+plotting.set_style()
+pd.options.display.float_format = "{:.4f}".format
+
+#%% md
+## 1. What an event study measures
+
+{cite:t}`FamaFisherJensenRoll1969` asked how stock prices adjust to the announcement of stock splits, and {cite:t}`BallBrown1968` asked whether accounting earnings contain information that prices had not yet incorporated. Both studies isolated the part of a return that could be attributed to a dated piece of news. That template is still the one in use:
+
+1. date the moment at which the market learns the news;
+2. predict the return that would have occurred without the news, using a model estimated on data that the news cannot have affected;
+3. attribute the difference between the realized and the predicted return to the news, and assess whether it is larger than chance variation.
+
+The difference in step 3 is the **abnormal return**. When prices incorporate public information quickly, the abnormal return over a short window around the announcement measures the change in the market's valuation of the security caused by the news. This interpretation rests on three maintained assumptions.
+
+* **The event is dated correctly.** If the market learned the news earlier (a leak, a rumour) or later (an announcement after the close) than the researcher assumes, the measured reaction is spread over other days or missed.
+* **Prices react quickly.** Semi-strong market efficiency, in the sense of {cite:t}`Fama1970`, implies that the reaction is concentrated in the first trading session after the release.
+* **The counterfactual model is adequate.** The predicted return must be what the security would have earned absent the event.
+
+The third assumption creates the **joint-hypothesis problem** {cite:p}`Fama1970,Fama1991`: a finding of non-zero abnormal returns can reflect the event, a misspecified model of expected returns, or a market that does not price information as assumed. Over a few days the choice of expected-return model matters little, because daily expected returns are small relative to the news; over months and years it becomes the dominant source of uncertainty (Session 8).
+
+An event study measures the **market's assessment** of an event, not its realized consequences. A merger that the market welcomes can later destroy value; the announcement return still correctly measures what investors expected at the time. Whether the event itself causes the reaction, rather than the information it reveals about the firm, is a separate question of identification that we return to in Sessions 11 and 12.
+
+#%% md
+## 2. Timeline and notation
+
+Time is measured in trading days relative to the event. Day $\tau = 0$ is the **event day**: the first trading session in which investors can trade on the news. The sample around each event is partitioned as follows.
+
+| Window | Days | Purpose |
+|---|---|---|
+| Estimation window | $[\tau_0, \tau_1]$, length $L = \tau_1 - \tau_0 + 1$ | estimate the normal-return model |
+| Gap | $[\tau_1 + 1, \tau_2 - 1]$ | keep pre-event information out of the estimation window |
+| Event window | $[\tau_2, \tau_3]$, length $W$ | measure abnormal returns |
+| Post-event window (optional) | after $\tau_3$ | study reversals or drift |
+
+Throughout the course the default is an estimation window of 250 trading days, $[-260, -11]$, and an event window that contains $[-10, +10]$. The ten-day gap protects the estimates from leakage before the announcement. These choices follow common practice {cite:p}`MacKinlay1997`; the trade-offs are examined in Session 2. They must be fixed before the abnormal returns are examined, because choosing windows after seeing the results is a form of specification search.
+
+#%% code hide
+fig, ax = plt.subplots(figsize=(10, 2.2))
+segments = [(-260, -11, plotting.BLUE, "Estimation window [-260, -11]"),
+            (-10.5, -10.5, "0.6", ""),
+            (-10, 10, plotting.ORANGE, "Event window [-10, +10]"),
+            (11, 40, plotting.GREEN, "Post-event window")]
+for a, b, c, lab in segments:
+    if b > a:
+        ax.barh(0, b - a + 1, left=a, height=0.5, color=c, alpha=0.85)
+        ax.text((a + b) / 2, 0, lab, ha="center", va="center", color="white", fontsize=9, fontweight="bold")
+ax.axvline(0, color="k", ls="--", lw=1)
+ax.text(0, 0.42, "τ = 0", ha="center", fontsize=9)
+ax.set_yticks([]); ax.set_xlim(-270, 45); ax.grid(False)
+ax.set_xlabel("Trading days relative to the event (τ)")
+ax.set_title("Event-study timeline used in this course")
+plt.show()
+
+#%% md
+## 3. Abnormal returns and their variance
+
+Let $R_{i\tau}$ be the simple return of security $i$ on event day $\tau$ and $\mathcal{F}_{\tau-1}$ the information set before the event. The abnormal return is
+
+$$
+AR_{i\tau} = R_{i\tau} - E\left[R_{i\tau} \mid \mathcal{F}_{\tau-1}\right].
+$$ (eq-ar)
+
+The conditional expectation is replaced by a **normal-return model**. The workhorse is the market model,
+
+$$
+R_{it} = \alpha_i + \beta_i R_{mt} + \varepsilon_{it}, \qquad E[\varepsilon_{it}] = 0, \quad \operatorname{Var}(\varepsilon_{it}) = \sigma^2_{\varepsilon_i},
+$$ (eq-mm)
+
+estimated by OLS on the $L$ days of the estimation window. The abnormal return is the out-of-sample prediction error $AR_{i\tau} = R_{i\tau} - \hat\alpha_i - \hat\beta_i R_{m\tau}$. Conditional on the market returns, and under the null hypothesis that the event has no effect, its variance is {cite:p}`CampbellLoMacKinlay1997`
+
+$$
+\operatorname{Var}(AR_{i\tau}) = \sigma^2_{\varepsilon_i}\left[1 + \frac{1}{L} + \frac{(R_{m\tau} - \hat\mu_m)^2}{\sum_{t=\tau_0}^{\tau_1}(R_{mt} - \hat\mu_m)^2}\right],
+$$ (eq-var-ar)
+
+where $\hat\mu_m$ is the mean market return in the estimation window. The first term is the variance of the disturbance; the other two are the sampling error in $\hat\alpha_i$ and $\hat\beta_i$. Note that the estimation-error terms are multiplied by $\sigma^2_{\varepsilon_i}$.
+
+Because every day of the event window uses the same estimated parameters, abnormal returns on different event days are correlated. In matrix form, with $\mathbf{Z}$ the $L \times 2$ matrix of regressors in the estimation window (a constant and the market return) and $\mathbf{Z}^*$ the corresponding $W \times 2$ matrix in the event window, the covariance matrix of the vector of abnormal returns is
+
+$$
+\mathbf{V}_i = \sigma^2_{\varepsilon_i}\left[\mathbf{I}_W + \mathbf{Z}^*(\mathbf{Z}'\mathbf{Z})^{-1}\mathbf{Z}^{*\prime}\right].
+$$ (eq-v)
+
+The **cumulative abnormal return** over $[\tau_a, \tau_b]$ is $CAR_i(\tau_a, \tau_b) = \boldsymbol\gamma'\mathbf{AR}_i$, where $\boldsymbol\gamma$ selects the days of the window, and its variance is $\boldsymbol\gamma'\mathbf{V}_i\boldsymbol\gamma$. Ignoring the estimation error gives the familiar approximation $(\tau_b - \tau_a + 1)\sigma^2_{\varepsilon_i}$, which understates the variance, the more so the shorter the estimation window. Under normality, $CAR_i / \sqrt{\boldsymbol\gamma'\hat{\mathbf{V}}_i\boldsymbol\gamma}$ follows a Student $t$ distribution with $L - 2$ degrees of freedom.
+
+**Simple or log returns?** Log returns add up over time, which is convenient, but the average of log returns across securities is not the log return of a portfolio. Because event studies average across securities, this course uses simple returns throughout and sums them over short windows; over long horizons we compound them explicitly (Session 8). The market return must be measured the same way as the stock return: the S&P 500 *price* index omits dividends whereas adjusted stock prices include them, so we use the CRSP value-weighted total market return from the Fama-French data library.
+
+#%% md
+## 4. Dating the event
+
+The event day is the first trading session in which the news can affect prices. It depends on the time of the release and on the trading calendar:
+
+| Release time (exchange time) | Event day $\tau = 0$ |
+|---|---|
+| before the open (09:30 in New York) | the same day |
+| during the session | the same day (the reaction may be split between $\tau = 0$ and $\tau = +1$) |
+| at or after the close (16:00) | the next trading day |
+| on a weekend or holiday | the next trading day |
+| time unknown | the same day if it is a session, but use a window that includes $\tau = +1$ |
+
+A frequent bug is to look up the event date in the trading calendar with a *forward fill*, which maps a Saturday announcement to the preceding Friday: $\tau = 0$ then falls **before** the news. The function `timing.event_day` applies the rules above; the next cell checks it on a few cases.
+
+#%% code
+cal = data.load_returns("SPY").dropna().index   # NYSE trading sessions
+cases = pd.to_datetime([
+    "2024-02-01 16:30",   # Thursday, after the close
+    "2024-02-01 07:00",   # Thursday, before the open
+    "2024-02-03 10:00",   # Saturday
+    "2024-03-28 18:30",   # Thursday evening before Good Friday (market closed on 29 March)
+]).tz_localize("America/New_York")
+out = timing.event_day(cases, cal)
+out.insert(0, "release", cases.tz_localize(None))
+out["forward_fill_bug"] = timing.naive_event_day(cases.tz_localize(None).normalize(), cal)["event_date"]
+out
+
+#%% md
+For the Saturday release, the forward-fill convention assigns the event to Friday, a session that ended before the news existed. For the Thursday evening release ahead of Good Friday, the correct event day is the following Monday, whereas the forward fill places it on the Thursday on which the news came out after the close.
+
+## 5. Application: Apple's results for the December 2023 quarter
+
+Apple released its results for the first quarter of fiscal 2024 on Thursday 1 February 2024, after the close of trading. The Yahoo Finance earnings calendar records the time stamp and the consensus forecast.
+
+#%% code
+ed = data.load_earnings_dates(["AAPL"])
+apple = ed[ed["timestamp"].dt.date == pd.Timestamp("2024-02-01").date()].copy()
+apple[["timing", "event_date"]] = timing.event_day(apple["timestamp"], cal)[["timing", "event_date"]].to_numpy()
+apple
+
+#%% md
+Event day zero is therefore **Friday 2 February 2024**. We estimate the market model on $[-260, -11]$ with the CRSP value-weighted market return and compute abnormal returns on $[-10, +10]$. To show what goes wrong with a careless date, we also run the same study with the release date of 1 February as day zero.
+
+#%% code
+ff = data.load_ff_factors()                  # daily Fama-French factors; mkt = total market return
+R = data.load_returns(["AAPL"])
+
+events = pd.DataFrame({"ticker": ["AAPL", "AAPL"],
+                       "event_date": [apple["event_date"].iloc[0], pd.Timestamp("2024-02-01")],
+                       "label": ["correct: 2 Feb", "release date: 1 Feb"]})
+res = es.run_event_study(events, R, ff, model="market",
+                         estimation_window=(-260, -11), event_window=(-10, 10))
+res["events"][["label", "event_date", "alpha", "beta", "sigma", "L", "df"]]
+
+#%% md
+The estimated beta and residual standard deviation describe Apple's normal behaviour over the year before the announcement. The next table shows, for each day of the event window, the abnormal return of the correctly dated study, its standard deviation from equation {eq}`eq-var-ar`, and the abnormal return obtained with the misdated event.
+
+#%% code
+correct = es.subset(res, [True, False])
+wrong = es.subset(res, [False, True])
+sd = np.sqrt(np.diag(correct["V"][0]))
+tab = pd.DataFrame({
+    "date": pd.to_datetime(correct["dates_evt"][0]).strftime("%a %d %b"),
+    "AR (%)": correct["ar"][0] * 100,
+    "sd (%)": sd * 100,
+    "t": correct["ar"][0] / sd,
+    "AR if tau=0 is 1 Feb (%)": wrong["ar"][0] * 100,
+}, index=pd.Index(correct["taus_evt"], name="tau"))
+tab.loc[-3:3]
+
+#%% md
+With the correct date, the reaction appears on $\tau = 0$. With the release date as day zero, the same price move is recorded on $\tau = +1$, and a test of $AR_0$ alone would look at a day on which nothing had happened yet.
+
+### 5.1 Cumulative abnormal returns and tests
+
+We now cumulate the abnormal returns over several windows. For each window the table reports the CAR, its standard deviation computed from the full matrix $\mathbf{V}$ (equation {eq}`eq-v`), the approximation that ignores estimation error, and the $t$ statistic with $L-2$ degrees of freedom.
+
+#%% code
+from scipy import stats
+
+rows = []
+for w in [(0, 0), (0, 1), (-1, 1), (-10, -2), (2, 10), (-10, 10)]:
+    c = es.car(correct, w).iloc[0]
+    n_days = w[1] - w[0] + 1
+    rows.append({"window": str(w), "CAR (%)": 100 * c["car"],
+                 "sd full (%)": 100 * np.sqrt(c["var_car"]),
+                 "sd no est. error (%)": 100 * np.sqrt(n_days) * correct["sigma"][0],
+                 "t": c["scar"], "p-value": 2 * stats.t.sf(abs(c["scar"]), c["df"])})
+pd.DataFrame(rows).set_index("window")
+
+#%% code
+fig, axes = plt.subplots(1, 2, figsize=(11, 4))
+taus = correct["taus_evt"]
+ax = axes[0]
+ax.bar(taus, correct["ar"][0] * 100, color=[plotting.ORANGE if v > 0 else plotting.BLUE for v in correct["ar"][0]])
+ax.plot(taus, 1.96 * sd * 100, color="0.4", ls=":", lw=1, label="±1.96 sd")
+ax.plot(taus, -1.96 * sd * 100, color="0.4", ls=":", lw=1)
+plotting.mark_event(ax, label=None)
+ax.set(title="A. Daily abnormal returns", xlabel="Event day τ", ylabel="AR (%)")
+ax.legend()
+ax = axes[1]
+cum = np.cumsum(correct["ar"][0])
+var_cum = np.array([correct["V"][0][: k + 1, : k + 1].sum() for k in range(len(taus))])
+ax.plot(taus, cum * 100, marker="o", ms=3, color=plotting.BLUE)
+ax.fill_between(taus, (cum - 1.96 * np.sqrt(var_cum)) * 100, (cum + 1.96 * np.sqrt(var_cum)) * 100,
+                color=plotting.BLUE, alpha=0.15, label="95% band under the null")
+plotting.mark_event(ax, label=None)
+ax.set(title="B. CAR from τ = -10", xlabel="Event day τ", ylabel="CAR (%)")
+ax.legend()
+fig.suptitle("Apple, results for the December 2023 quarter (released 1 Feb 2024 after the close)", fontweight="bold")
+fig.tight_layout()
+plt.show()
+
+#%% md
+The key numbers, computed from the tables above:
+
+#%% code
+c01 = es.car(correct, (0, 1)).iloc[0]
+c0 = es.car(correct, (0, 0)).iloc[0]
+surprise = 100 * (apple["eps_reported"].iloc[0] / apple["eps_estimate"].iloc[0] - 1)
+print(f"Reported EPS exceeded the consensus by {surprise:.1f}%.")
+print(f"Abnormal return on the event day: {100 * c0['car']:.2f}% (t = {c0['scar']:.2f}).")
+print(f"CAR over [0, +1]: {100 * c01['car']:.2f}% (t = {c01['scar']:.2f}).")
+
+#%% md
+**Reading the results.** Apple beat the EPS consensus, yet its abnormal return on the event day was about $-1.7\%$, with a $t$ statistic of $-1.8$ ($p \approx 0.07$); over $[0, +1]$ the CAR is close to zero. A positive EPS surprise does not imply a positive abnormal return: prices respond to the whole release (revenue by segment and region, margins, guidance for the next quarter), and the EPS consensus measures expectations along a single dimension. Session 7 studies the relation between surprises and returns across thousands of announcements.
+
+Two further lessons follow from the CAR table.
+
+* **A single announcement is a noisy measurement.** Apple's residual standard deviation is about 0.9% per day, so an abnormal return larger than 1% in absolute value occurs by chance on roughly one day in four. A one-day reaction of 1.7% is unusual but not decisive.
+* **Wide windows accumulate unrelated news.** The CAR over $[-10, +10]$ is about $-9.5\%$ with $t \approx -2.2$, but almost all of it comes from the days before and after the announcement window. Attributing it to the earnings release would be a mistake: the window was chosen to illustrate the timeline, not to measure the reaction. Short windows around a well-dated event isolate the news; long windows require the model of normal returns to be right for many days and invite contamination by other events.
+
+The sensible conclusion for this event is that the announcement moved Apple's price by an amount that is within the range of ordinary daily variation. This is why event studies aggregate across many events, which is the subject of Session 3.
+
+### 5.2 How much does estimation error matter?
+
+Equation {eq}`eq-v` shows that the estimation error shrinks with the length of the estimation window. The next cell re-estimates the model with windows of 60, 120 and 250 days and reports the share of $\operatorname{Var}(CAR(-10, 10))$ that is due to estimation error.
+
+#%% code
+rows = []
+for L in [60, 120, 250]:
+    r = es.run_event_study(events.iloc[:1], R, ff, "market", (-10 - L, -11), (-10, 10), min_estimation_obs=L)
+    c = es.car(r, (-10, 10)).iloc[0]
+    naive = 21 * r["sigma"][0] ** 2
+    rows.append({"L": L, "beta": r["events"]["beta"].iloc[0], "sigma (%)": 100 * r["sigma"][0],
+                 "Var(CAR) full x 1e4": 1e4 * c["var_car"], "share due to estimation error": 1 - naive / c["var_car"]})
+pd.DataFrame(rows).set_index("L")
+
+#%% md
+With 250 days of data, estimation error accounts for only a small fraction of the variance of a 21-day CAR; with 60 days it is several times larger. The intercept contributes $W^2\sigma^2/L$ to the variance of a $W$-day CAR, which is why the share grows quickly with the window length relative to $L$.
+
+## 6. Threats to validity
+
+The following problems recur in published event studies. Each later session returns to one or more of them.
+
+* **Misdated events.** Use time stamps and the trading calendar (Section 4). If only the date is known, use a window that includes $\tau = +1$ and report $\tau = 0$ and $\tau = +1$ separately.
+* **Leakage and anticipation.** If information reaches the market before the announcement, part of the reaction occurs before $\tau = 0$ and the announcement return understates the total effect (Session 11).
+* **Confounding events.** Other news released in the event window (another announcement by the same firm, a macroeconomic release on the same day) contaminates the abnormal return (Session 11).
+* **Event clustering.** When many events share calendar dates, abnormal returns are correlated across events and standard tests over-reject (Sessions 4 and 6).
+* **Sample selection and look-ahead bias.** The sample must be defined with information available at the time of each event: selecting "successful" mergers, or today's index members, conditions on outcomes (Session 3).
+* **Thin trading.** Stale prices bias beta estimates and spread reactions over several days (Session 2).
+* **Model misspecification.** Unimportant over a few days, decisive over long horizons (Sessions 2 and 8).
+
+## 7. Summary
+
+* An event study measures the market's revaluation of a security in response to dated news, relative to a model of normal returns.
+* Event day zero is the first session in which investors can trade on the news. Getting it wrong moves the measured reaction to another day.
+* The abnormal return is a prediction error; its variance includes the sampling error of the normal-return parameters, which also makes abnormal returns serially correlated within the event window.
+* One announcement is a weak basis for inference. Session 2 examines the choice of normal-return model; Session 3 aggregates across thousands of announcements.
+
+## Exercises
+
+:::{exercise} Apple, December 2024 quarter
+:label: ex-1-1
+Apple released its results for the first quarter of fiscal 2025 on 30 January 2025. Using the earnings calendar, determine $\tau = 0$, then estimate $CAR(0, +1)$ with the market model and test it.
+:::
+
+:::{solution} ex-1-1
+:class: dropdown
+```python
+a25 = ed[ed["timestamp"].dt.date == pd.Timestamp("2025-01-30").date()]
+d0 = timing.event_day(a25["timestamp"], cal)["event_date"].iloc[0]   # 31 January 2025 (after-close release)
+r25 = es.run_event_study(pd.DataFrame({"ticker": ["AAPL"], "event_date": [d0]}), R, ff, "market")
+es.car(r25, (0, 1))
+```
+The release came after the close on Thursday 30 January, so $\tau = 0$ is Friday 31 January. Report the CAR, its $t$ statistic with $L-2$ degrees of freedom and the $p$-value.
+:::
+
+:::{exercise} Variance of a long CAR
+:label: ex-1-2
+Show that, in the market model, the intercept's estimation error adds $W^2 \sigma^2_\varepsilon / L$ to the variance of a $W$-day CAR when the market returns in the event window equal their estimation-window mean. Use this result to explain the pattern in the table of Section 5.2.
+:::
+
+:::{solution} ex-1-2
+:class: dropdown
+If $R_{m\tau} = \hat\mu_m$ for all event days, then $\mathbf{Z}^*$ has identical rows $(1, \hat\mu_m)$ and $\mathbf{Z}^*(\mathbf{Z}'\mathbf{Z})^{-1}\mathbf{Z}^{*\prime} = \frac{1}{L}\boldsymbol\iota\boldsymbol\iota'$, because the fitted value of an OLS regression at the regressor means has variance $\sigma^2/L$. Hence $\boldsymbol\iota'\mathbf{V}\boldsymbol\iota = \sigma^2(W + W^2/L)$. The share of estimation error is $(W/L)/(1 + W/L)$: about 8% for $W = 21$ and $L = 250$, and 26% for $L = 60$. The slope term adds a little more when market returns in the event window are far from their mean.
+:::
+
+:::{exercise} Timing rules
+:label: ex-1-3
+A company releases news at 07:45 on a Monday that is a US market holiday (for example Labor Day), and a second company releases news at 16:05 on the Friday before. Which session is $\tau = 0$ for each release? Verify your answer with `timing.event_day`.
+:::
+
+:::{solution} ex-1-3
+:class: dropdown
+Both releases reach the market at the Tuesday open, so both have $\tau = 0$ on Tuesday. The Friday release came after the close; the Monday release came on a day without a session.
+```python
+timing.event_day(pd.to_datetime(["2025-09-01 07:45", "2025-08-29 16:05"]).tz_localize("America/New_York"), cal)
+```
+:::

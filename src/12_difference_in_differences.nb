@@ -1,0 +1,271 @@
+#%% md
+# Session 12. Difference-in-differences and two-way fixed effects
+
+The market model builds the counterfactual from a security's own past relation with the market. When an event affects a whole group of firms, or when the outcome is not a stock return, a more convincing counterfactual is often a **comparison group**: units that were not affected but were otherwise subject to the same shocks. Difference-in-differences (DiD) formalizes this idea. Its panel implementation, two-way fixed effects (TWFE), produces the "event-study plots" of applied economics. This session develops DiD, shows when TWFE fails under staggered adoption, implements the estimators that fix it, and connects DiD to the finance event study.
+
+**Learning objectives.**
+
+1. State the parallel-trends assumption and relate the DiD counterfactual to the market-model counterfactual.
+2. Estimate static and dynamic TWFE regressions, with binned end points and clustered standard errors.
+3. Explain why TWFE can be biased when treatment is staggered and effects are heterogeneous.
+4. Estimate group-time average treatment effects (Callaway and Sant'Anna) and interaction-weighted event-study coefficients (Sun and Abraham).
+5. Conduct valid inference when treatment occurs on a single date.
+
+**Key readings.** {cite:t}`AngristPischke2009`, chapter 5; {cite:t}`BertrandDufloMullainathan2004`; {cite:t}`GoodmanBacon2021`; {cite:t}`deChaisemartinDHaultfoeuille2020`; {cite:t}`CallawaySantAnna2021`; {cite:t}`SunAbraham2021`; {cite:t}`BorusyakJaravelSpiess2024`; {cite:t}`RothSantAnnaBilinskiPoe2023`.
+
+#%% code
+import sys, pathlib, warnings
+ROOT = next(p for p in [pathlib.Path.cwd(), *pathlib.Path.cwd().parents] if (p / "eventstudy").is_dir())
+sys.path.insert(0, str(ROOT))
+warnings.filterwarnings("ignore", category=FutureWarning)
+warnings.filterwarnings("ignore", message="Inputs contain missing values")
+
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import statsmodels.api as sm
+from scipy import stats
+import eventstudy as es
+from eventstudy import data, plotting, did
+
+plotting.set_style()
+pd.options.display.float_format = "{:.4f}".format
+
+#%% md
+## 1. Two ways to build a counterfactual
+
+Let $Y_{it}(1)$ and $Y_{it}(0)$ be the outcomes of unit $i$ at time $t$ with and without treatment. The effect on a treated unit is $Y_{it}(1) - Y_{it}(0)$; the second term is never observed after treatment.
+
+* The **market model** predicts $Y_{it}(0)$ from the unit's own history: $\hat Y_{it}(0) = \hat\alpha_i + \hat\beta_i R_{mt}$. It requires the relation with the market to be stable and the market itself to be unaffected by the event.
+* **Difference-in-differences** predicts the *change* in $Y_{it}(0)$ from the change observed in a comparison group. With treated group $T$, control group $C$, and periods before and after,
+$$
+\hat\tau_{DiD} = \left(\bar Y_{T,\text{post}} - \bar Y_{T,\text{pre}}\right) - \left(\bar Y_{C,\text{post}} - \bar Y_{C,\text{pre}}\right).
+$$
+It requires **parallel trends**: absent treatment, the outcomes of the two groups would have changed by the same amount,
+$$
+E[Y_{it}(0) - Y_{i,t-1}(0) \mid T] = E[Y_{it}(0) - Y_{i,t-1}(0) \mid C].
+$$
+
+Parallel trends cannot be tested, because it concerns counterfactual outcomes after treatment. Parallel *pre-trends* are a diagnostic, not a proof, and testing for them and reporting only the specifications that pass distorts inference {cite:p}`Roth2022`.
+
+## 2. From the 2x2 comparison to TWFE
+
+With many units and periods, the TWFE regression
+$$
+Y_{it} = \alpha_i + \lambda_t + \delta D_{it} + \varepsilon_{it}
+$$ (eq-twfe)
+includes unit effects $\alpha_i$, period effects $\lambda_t$ and a treatment indicator $D_{it}$. In the 2x2 case $\hat\delta$ equals the DiD of means; the course's unit tests verify this identity. The period effects are a non-parametric counterpart of the market factor: they absorb every shock common to all units in a period.
+
+The **dynamic** specification replaces $D_{it}$ by indicators of time relative to treatment,
+$$
+Y_{it} = \alpha_i + \lambda_t + \sum_{k \ne -1} \mu_k \mathbf 1\{t - G_i = k\} + \varepsilon_{it},
+$$
+where $G_i$ is the first treated period of unit $i$. The coefficients $\mu_k$ for $k < 0$ are pre-trend diagnostics; those for $k \ge 0$ trace the dynamic effect. Relative times beyond the plotted range must be **binned** into the end points, otherwise they silently join the reference period {cite:p}`SchmidheinySiegloch2023`.
+
+**Inference.** Outcomes are serially correlated within units, and the treatment indicator is highly persistent, so conventional standard errors are far too small {cite:p}`BertrandDufloMullainathan2004`. Cluster by unit (or by the level at which treatment is assigned). With few clusters, cluster-robust errors are themselves unreliable; the wild cluster bootstrap is the standard remedy {cite:p}`CameronGelbachMiller2008`.
+
+## 3. Staggered adoption and the failure of TWFE
+
+When units are treated at different dates, $\hat\delta_{TWFE}$ is a weighted average of all 2x2 comparisons in the data {cite:p}`GoodmanBacon2021`. Some of those comparisons use *already treated* units as controls for later-treated units. If treatment effects change over time, the change in the already-treated group's effect is subtracted from the later group's effect, and the resulting estimate can be far from any average treatment effect. {cite:t}`deChaisemartinDHaultfoeuille2020` show that TWFE then weights some group-time effects *negatively*, so the estimate can even have the wrong sign. The dynamic specification suffers from the same contamination across relative times {cite:p}`SunAbraham2021`.
+
+The solutions estimate clean comparisons first and aggregate them afterwards.
+
+* **Callaway and Sant'Anna (2021)**: for each cohort $g$ (units first treated in period $g$) and period $t$,
+$$
+ATT(g, t) = E[Y_t - Y_{g-1} \mid G = g] - E[Y_t - Y_{g-1} \mid C],
+$$
+where $C$ is the never-treated group or the not-yet-treated units. The $ATT(g,t)$ are then averaged by cohort size, or by event time $e = t - g$.
+* **Sun and Abraham (2021)**: one regression with cohort-by-relative-time indicators and never-treated units as controls, followed by a weighted average across cohorts at each relative time.
+* **Borusyak, Jaravel and Spiess (2024)**: impute $Y_{it}(0)$ from a TWFE model fitted to untreated observations only.
+
+## 4. Application A: minimum wages and teen employment
+
+The `mpdta` dataset of {cite:t}`CallawaySantAnna2021` is a balanced panel of 500 US counties from 2003 to 2007. Some counties' states raised the minimum wage in 2004, 2006 or 2007; the rest were not treated during the sample. The outcome is the log of teen employment. It is a real staggered-adoption design, small enough to study every step.
+
+#%% code
+mp = data.load_mpdta()
+mp["treated_now"] = ((mp["first.treat"] > 0) & (mp["year"] >= mp["first.treat"])).astype(int)
+print(mp.groupby("first.treat")["countyreal"].nunique().rename("counties").to_frame().T)
+mp.head()
+
+#%% code
+tw = did.twfe(mp, "lemp", "treated_now", "countyreal", "year")
+cs_never = did.callaway_santanna(mp, "lemp", "countyreal", "year", "first.treat", control="never", n_boot=499, seed=1)
+cs_nyt = did.callaway_santanna(mp, "lemp", "countyreal", "year", "first.treat", control="not_yet", n_boot=499, seed=1)
+pd.DataFrame({
+    "estimate": [tw.params["treated_now"], cs_never["simple"], cs_nyt["simple"]],
+    "se": [tw.std_errors["treated_now"], cs_never["simple_se"], cs_nyt["simple_se"]],
+}, index=["static TWFE (clustered by county)", "Callaway-Sant'Anna, never-treated controls",
+          "Callaway-Sant'Anna, not-yet-treated controls"])
+
+#%% md
+The group-time effects behind the Callaway-Sant'Anna estimate are below. The values for $t \ge g$ match those reported by the authors' R package `did` to four decimals, which the course's unit tests verify.
+
+#%% code
+att = cs_never["att_gt"].copy()
+att["post"] = att["time"] >= att["group"]
+att.pivot(index="group", columns="time", values="att").round(4)
+
+#%% code
+es_twfe = did.event_study_twfe(mp, "lemp", "countyreal", "year", "first.treat", leads=4, lags=3)
+es_sa = did.sun_abraham(mp, "lemp", "countyreal", "year", "first.treat", leads=4, lags=3)
+es_cs = cs_never["dynamic"]
+fig, ax = plt.subplots(figsize=(9.5, 4.2))
+for lab, dfk, c, off in [("dynamic TWFE (binned)", es_twfe.rename(columns={"coef": "att"}), plotting.ORANGE, -0.15),
+                         ("Sun-Abraham", es_sa, plotting.GREEN, 0.0),
+                         ("Callaway-Sant'Anna", es_cs.reindex(range(-4, 4)).dropna().rename_axis("rel_time"), plotting.BLUE, 0.15)]:
+    k = np.array(dfk.index, float)
+    ax.errorbar(k + off, dfk["att"], yerr=1.96 * dfk["se"], fmt="o", capsize=3, color=c, label=lab)
+ax.axhline(0, color="0.5", lw=0.8); ax.axvline(-0.5, color="0.3", ls="--", lw=1)
+ax.set(xlabel="years relative to the minimum-wage increase", ylabel="effect on log teen employment",
+       title="Event-study estimates (95% intervals)")
+ax.legend(); plt.show()
+
+#%% md
+In this dataset the three estimators tell a similar story: no clear pre-trend and a decline in teen employment that grows with the time since the increase. That agreement is itself informative. TWFE is biased when effects are heterogeneous across cohorts *and* already-treated units serve as controls; here a large never-treated group provides most of the comparisons, which limits the problem. In panels where all units are eventually treated, or where early cohorts dominate, the estimators can diverge sharply {cite:p}`GoodmanBacon2021,RothSantAnnaBilinskiPoe2023`.
+
+## 5. Application B: one policy shock, exposed and unexposed firms
+
+Finance applications often have a single treatment date and a continuous or sectoral exposure. As an illustration, consider again the US tariff announcement of 2 April 2025 (first session 3 April). We compare S&P 100 firms in sectors that produce or sell imported goods (Consumer Discretionary, Information Technology, Industrials, Materials) with firms in domestically oriented service sectors (Utilities, Financials, Real Estate, Health Care, Communication Services). The classification is coarse, and Exercise 12.2 asks you to criticize it; the purpose is to show the mechanics and, above all, the inference.
+
+#%% code
+uni = data.load_event_file("sp100_universe")
+uni = uni[uni["ticker"] != "GOOG"]
+exposed = ["Consumer Discretionary", "Information Technology", "Industrials", "Materials"]
+sheltered = ["Utilities", "Financials", "Real Estate", "Health Care", "Communication Services"]
+grp = uni[uni["sector"].isin(exposed + sheltered)].assign(treated=lambda x: x["sector"].isin(exposed).astype(int))
+R_all = data.load_returns(grp["ticker"].tolist()).loc["2023-06-01":"2025-06-30"]
+cal = R_all.index
+treated_tk = grp.loc[grp["treated"] == 1, "ticker"]
+control_tk = grp.loc[grp["treated"] == 0, "ticker"]
+print(f"exposed firms: {len(treated_tk)}, sheltered firms: {len(control_tk)}")
+
+from linearmodels.panel import PanelOLS
+
+def twfe_event(day0, ks=range(-5, 11), pre=80, post=10):
+    """TWFE regression of daily returns (%) on firm and day effects and exposed x day-k indicators.
+
+    The reference period is every day from -pre to -6, so each coefficient is the
+    exposed-minus-sheltered return on day k relative to its average before the event.
+    """
+    t0 = cal.get_loc(pd.Timestamp(day0))
+    win = cal[t0 - pre:t0 + post + 1]
+    long = (100 * R_all.loc[win]).stack().rename("ret").reset_index().rename(columns={"level_1": "ticker"})
+    long["k"] = long["date"].map(pd.Series(np.arange(len(win)) - pre, index=win))
+    long["treated"] = long["ticker"].isin(treated_tk).astype(int)
+    X = pd.DataFrame({f"k{k}": ((long["treated"] == 1) & (long["k"] == k)).astype(float) for k in ks})
+    p = pd.concat([long[["ticker", "k", "ret"]], X], axis=1).set_index(["ticker", "k"])
+    return PanelOLS(p["ret"], p[X.columns], entity_effects=True, time_effects=True).fit(
+        cov_type="clustered", cluster_entity=True)
+
+def portfolio_event(day0, k_a, k_b, pre=80):
+    """Exposed-minus-sheltered portfolio CAR, with variance from days -pre to -6."""
+    t0 = cal.get_loc(pd.Timestamp(day0))
+    d = 100 * (R_all[treated_tk].mean(axis=1) - R_all[control_tk].mean(axis=1))
+    ref = d.iloc[t0 - pre:t0 - 5]
+    car_d = d.iloc[t0 + k_a:t0 + k_b + 1].sum() - (k_b - k_a + 1) * ref.mean()
+    return car_d, np.sqrt(k_b - k_a + 1) * ref.std(ddof=1)
+
+fit = twfe_event("2025-04-03")
+coef = fit.params.rename(lambda c: int(c[1:]))
+se_firm = fit.std_errors.rename(lambda c: int(c[1:]))
+pd.DataFrame({"coef (pp)": coef, "firm-clustered se": se_firm, "t": coef / se_firm}).loc[-5:4].round(3)
+
+#%% md
+The coefficients on days $-5$ to $-1$ are the pre-trend diagnostics. They lie between about $-1$ and $+1.4$ percentage points and alternate in sign, and several have firm-clustered $t$ statistics above 2. Taken at face value, those $t$ statistics would signal a violation of parallel trends; the placebo test below shows that they say more about the standard errors than about the trends. On the first session after the announcement, exposed firms underperformed sheltered firms by about 3.6 percentage points.
+
+**Inference with one treatment date.** Firm-clustered standard errors treat the exposed firms as independent sources of information about the treatment. But on any given day, exposed firms share sector shocks that the day effects (which are common to *all* firms) do not remove, so their returns are correlated within the day. With a single treatment date, the effective number of independent observations of the treatment is one {cite:p}`BertrandDufloMullainathan2004`.
+
+The transparent alternative is the **portfolio approach** of Session 4: take the daily return difference between the exposed and sheltered portfolios, use the pre-event days to estimate its variance, and test the post-event cumulative difference. Its point estimate equals the TWFE estimate up to the composition of the portfolios; its standard error comes from how much the two groups normally diverge on a single day.
+
+#%% code
+rows = []
+for a, b in [(0, 0), (0, 1), (0, 4)]:
+    car_d, se_p = portfolio_event("2025-04-03", a, b)
+    names = [f"k{k}" for k in range(a, b + 1)]
+    se_f = np.sqrt(fit.cov.loc[names, names].to_numpy().sum())
+    rows.append({"window": f"[{a}, +{b}]", "TWFE sum of coefficients": coef.loc[a:b].sum(), "firm-clustered se": se_f,
+                 "portfolio CAR difference": car_d, "portfolio se (pre-event)": se_p,
+                 "t firm-clustered": coef.loc[a:b].sum() / se_f, "t portfolio": car_d / se_p})
+pd.DataFrame(rows).set_index("window").round(3)
+
+#%% md
+The two point estimates agree, and on this event the two standard errors happen to be of similar size. They are similar for opposite reasons. On 3 April 2025 the dispersion of returns *across firms* was exceptional, which inflates the firm-clustered standard error; the portfolio standard error, computed from calm pre-event days, ignores that event-induced variance but accounts for the correlation among firms. To see which standard error can be trusted on ordinary days, we run the same tests on about 50 placebo dates in 2024, spaced a week apart, when no tariff announcement took place.
+
+#%% code
+placebo = cal[(cal >= "2024-01-15") & (cal <= "2024-12-15")][::5][:50]
+rej = []
+for d in placebo:
+    f0 = twfe_event(d, ks=[0], pre=80, post=0)
+    car_d, se_p = portfolio_event(d, 0, 0)
+    rej.append((abs(f0.tstats["k0"]) > 1.96, abs(car_d / se_p) > 1.96))
+rej = np.array(rej)
+print(f"rejection rate at 5% on {len(placebo)} placebo dates: firm-clustered {rej[:, 0].mean():.0%}, portfolio {rej[:, 1].mean():.0%}")
+
+#%% md
+On ordinary days the firm-clustered test rejects in almost half of the placebo dates: it mistakes the routine daily divergence between sectors for a treatment effect. The portfolio test rejects at close to the nominal 5%. The same flaw explains the "significant" pre-trend coefficients above. On the event day itself, the portfolio test's weakness (no allowance for event-induced variance) matters, and the Kolari-Pynnönen logic of Session 4 or a GARCH model of the portfolio difference (Session 9) would complete the analysis. The general lesson is that with one treatment date, the unit of inference is the date, not the firm.
+
+#%% code
+fig, ax = plt.subplots(figsize=(9.5, 3.8))
+cum = coef.reindex(range(-5, 11)).cumsum()
+pre_sd = portfolio_event("2025-04-03", 0, 0)[1]
+ax.plot(cum.index, cum.values, marker="o", ms=3, color=plotting.BLUE, label="cumulated TWFE coefficients from day -5")
+band = 1.96 * pre_sd * np.sqrt(cum.index.to_numpy() + 6)
+ax.fill_between(cum.index, -band, band, color="0.85", label="±1.96 sd of cumulated pre-event noise")
+ax.axhline(0, color="0.5", lw=0.8); ax.axvline(-0.5, color="0.3", ls="--", lw=1)
+ax.set(xlabel="sessions relative to 3 April 2025", ylabel="exposed minus sheltered (pp)",
+       title="Cumulative return difference, exposed minus sheltered sectors")
+ax.legend(loc="lower left"); plt.show()
+
+#%% md
+The cumulative difference falls sharply on the first two sessions and then recovers, largely after the pause of the reciprocal tariffs announced on 9 April 2025 (day 4). As in Session 10, a window of several days measures the announcement *and* the subsequent news.
+
+## 6. DiD and event studies compared
+
+| | Market-model event study | Difference-in-differences |
+|---|---|---|
+| Counterfactual | the unit's own past relation with the market | the change in a comparison group |
+| Key assumption | stable normal-return model; market unaffected | parallel trends |
+| Natural outcome | daily returns around a precise date | any outcome, often at low frequency |
+| Handles market-wide events | no (the market absorbs them) | yes, if a less exposed group exists |
+| Main inference risk | event-induced variance, clustering | serial correlation, few treated clusters, staggered timing |
+
+The two approaches answer the same question with different assumptions. When both are feasible, report both.
+
+## Exercises
+
+:::{exercise} Not-yet-treated controls
+:label: ex-12-1
+Plot the dynamic Callaway-Sant'Anna estimates with never-treated and with not-yet-treated controls on the same figure. Why do the estimates for the 2004 cohort at long horizons rely on the never-treated group under both choices?
+:::
+
+:::{solution} ex-12-1
+:class: dropdown
+```python
+ax = plt.gca()
+for lab, r in [("never", cs_never), ("not yet", cs_nyt)]:
+    ax.errorbar(r["dynamic"].index, r["dynamic"]["att"], yerr=1.96 * r["dynamic"]["se"], fmt="o", label=lab)
+ax.legend()
+```
+By 2007 every eventually treated county has been treated, so no not-yet-treated units remain; the only valid controls for late periods are never-treated counties.
+:::
+
+:::{exercise} Exposure measure
+:label: ex-12-2
+Criticize the sector classification of Application B. Propose a firm-level, pre-determined measure of exposure to tariffs that could be built from public data (for example from 10-K segment disclosures or from each firm's return on earlier tariff announcements), and explain how you would use a continuous exposure in the regression.
+:::
+
+:::{solution} ex-12-2
+:class: dropdown
+Sectors mix firms with very different supply chains (a software firm and a hardware firm are both Information Technology) and their exposures are not measured. Better measures include the share of revenue from foreign operations, the share of cost of goods sold sourced abroad, or a "tariff beta" estimated from returns on earlier tariff news (measured before 2 April 2025). With a continuous exposure $x_i$, replace the treated indicator by $x_i$ in the interactions: $\mu_k$ then measures the additional return per unit of exposure.
+:::
+
+:::{exercise} A placebo date
+:label: ex-12-3
+How sensitive are the placebo rejection rates of Section 5 to the reference window and to the clustering choice?
+:::
+
+:::{solution} ex-12-3
+:class: dropdown
+Section 5 already reports the rejection rates on 50 placebo dates. To extend it, vary the reference window (`pre`) and the composition of the groups, and check whether the firm-clustered test can be rescued by clustering by day as well (two-way clustering). With a single treated day per placebo, clustering by day leaves one cluster for the treatment, which illustrates why the portfolio approach is the natural solution.
+:::

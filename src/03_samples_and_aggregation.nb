@@ -1,0 +1,294 @@
+#%% md
+# Session 3. Building an event sample and aggregating abnormal returns
+
+Most research questions concern a type of event rather than one occurrence: *on average*, how do prices react to earnings announcements, to dividend cuts, to merger bids? This session builds a sample of almost 4,000 earnings announcements, documents each screening step, and aggregates abnormal returns across events. It also shows how the timing of releases, the sign of the news and the weighting scheme shape the aggregate result.
+
+**Learning objectives.**
+
+1. Construct an event sample from a public calendar and report a screening table.
+2. Recognize survivorship and look-ahead bias in sample construction.
+3. Define AAR and CAAR and derive their variances under independence and under cross-sectional dependence.
+4. Compare equal, value and precision weighting, and know which question each answers.
+5. Produce the standard event-study figure and read it critically.
+
+**Key readings.** {cite:t}`MacKinlay1997`, sections 5 and 6; {cite:t}`BallBrown1968`; {cite:t}`BernardThomas1989`; {cite:t}`DellaVignaPollet2009`; {cite:t}`KothariWarner2007`.
+
+#%% code
+import sys, pathlib, warnings
+ROOT = next(p for p in [pathlib.Path.cwd(), *pathlib.Path.cwd().parents] if (p / "eventstudy").is_dir())
+sys.path.insert(0, str(ROOT))
+warnings.filterwarnings("ignore", category=FutureWarning)
+
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import eventstudy as es
+from eventstudy import data, samples, timing, plotting, inference as inf
+
+plotting.set_style()
+pd.options.display.float_format = "{:.4f}".format
+
+#%% md
+## 1. Building the sample
+
+The events are the quarterly earnings releases of the firms in the S&P 100 index. The release calendar, the time stamp of each release and the analysts' consensus forecast of earnings per share (EPS) come from Yahoo Finance. Daily total returns come from the same source, and the factors from the Kenneth French data library. The function `samples.earnings_sample` performs every step and returns a screening table, which is the first table of any event-study paper.
+
+#%% code
+ev, screen = samples.earnings_sample("2016-01-01", "2025-12-31")
+screen
+
+#%% md
+**Survivorship bias.** The firms are the *current* members of the S&P 100. Firms that were in the index in 2016 but have since been acquired, gone bankrupt or shrunk out of it are missing, and firms that grew into the index are included even in the years before they were large. Any outcome correlated with subsequent success is therefore over-represented. For short-window earnings reactions the bias is likely small, but it would be serious for a study of long-run returns (Session 8). The remedy is a point-in-time universe, such as historical index membership from CRSP or Compustat, and returns that include delisting returns.
+
+**Look-ahead bias in variables.** Every characteristic used to split or weight the sample must be measured before the event. Our surprise uses the consensus forecast available before the release and the price two sessions before $\tau = 0$; market capitalization uses shares outstanding reported at least 30 days before the event. Using today's market values as weights, a common shortcut, would weight past events by how successful the firms subsequently became.
+
+### 1.1 Timing of releases
+
+#%% code
+ev["weekday"] = ev["timestamp"].dt.day_name()
+pd.crosstab(ev["weekday"], ev["timing"], margins=True).reindex(
+    ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "All"])
+
+#%% md
+About three in five releases come before the open and two in five after the close; releases during trading hours are rare. Releases after the close are moved to the next session, and so are releases on days without a session (almost all of them are Berkshire Hathaway's, which reports on Saturday mornings). Few firms report after the close on a Friday, a slot associated with less investor attention and a weaker immediate response {cite:p}`DellaVignaPollet2009`.
+
+The index contains two share classes of Alphabet (GOOGL and GOOG). Keeping both would count each Alphabet release twice with perfectly correlated abnormal returns, so the sample keeps only GOOGL. The same check is needed in any sample built from security-level data: the unit of observation is the event, not the security.
+
+### 1.2 Clustering in calendar time
+
+Earnings seasons concentrate announcements in a few weeks of each quarter, so many events share event days.
+
+#%% code
+per_day = ev.groupby("event_date").size()
+print(f"distinct event days: {per_day.size}; events per day: mean {per_day.mean():.1f}, max {per_day.max()}")
+print(f"share of events whose day 0 is shared with at least one other event: {np.mean(ev['event_date'].map(per_day) > 1):.1%}")
+
+fig, ax = plt.subplots(figsize=(10, 3))
+per_week = ev.set_index("event_date").resample("W").size()
+ax.bar(per_week.index, per_week.values, width=6, color=plotting.BLUE)
+ax.set(title="Announcements per week", ylabel="events")
+plt.show()
+
+#%% md
+Clustering matters for inference: on a day when many firms report, abnormal returns share whatever the market model fails to remove (an industry shock, a sector rotation). Section 3 below shows how to account for this; Sessions 4 and 6 show what happens if one does not.
+
+## 2. Aggregation
+
+For $N$ events, the **average abnormal return** on event day $\tau$ and the **cumulative average abnormal return** over $[\tau_a, \tau_b]$ are
+
+$$
+AAR_\tau = \frac{1}{N}\sum_{i=1}^N AR_{i\tau}, \qquad
+CAAR(\tau_a, \tau_b) = \sum_{\tau=\tau_a}^{\tau_b} AAR_\tau = \frac{1}{N}\sum_{i=1}^N CAR_i(\tau_a, \tau_b).
+$$ (eq-caar)
+
+The two expressions for the CAAR are identical because sums can be exchanged.
+
+**Variance under independence.** If abnormal returns are independent across events,
+
+$$
+\operatorname{Var}\left[CAAR(\tau_a, \tau_b)\right] = \frac{1}{N^2}\sum_{i=1}^N \boldsymbol\gamma'\mathbf{V}_i\boldsymbol\gamma,
+$$ (eq-var-ind)
+
+which uses each event's own estimation-window variance (the time-series approach). Alternatively, the variance can be estimated from the **cross-sectional dispersion** of the CARs, $s^2_{CAR}/N$ with $s^2_{CAR} = \frac{1}{N-1}\sum_i (CAR_i - CAAR)^2$. The cross-sectional estimator is robust to an increase in variance on event days (event-induced variance), because it uses event-window data.
+
+**Variance under cross-sectional dependence.** If abnormal returns are correlated across events,
+
+$$
+\operatorname{Var}\left[CAAR\right] = \frac{1}{N^2}\sum_{i}\sum_{j}\operatorname{Cov}(CAR_i, CAR_j),
+$$
+
+and the covariances do not vanish. Neither estimator above captures them. In particular, the cross-sectional dispersion does **not** reflect a common shock: if every CAR is shifted by the same amount, the dispersion is unchanged while the mean moves. With average pairwise correlation $\bar\rho$ and equal variances, the variance of the mean is $\frac{\sigma^2}{N}\left[1 + (N-1)\bar\rho\right]$, so even a small correlation matters when $N$ is large. Remedies are to cluster standard errors by event date, to use the time series of portfolio abnormal returns (the crude dependence adjustment of {cite:t}`BrownWarner1980`), or to adjust the statistic for the average correlation {cite:p}`KolariPynnonen2010`. Session 4 develops all three.
+
+## 3. Average reaction to earnings announcements
+
+#%% code
+ff = data.load_ff_factors()
+R = data.load_returns(ev["ticker"].unique())
+res = es.run_event_study(ev, R, ff, "market", estimation_window=(-260, -11), event_window=(-10, 20))
+print("events:", res["ar"].shape[0])
+res["dropped"]
+
+#%% code
+fig = plotting.four_panel(res, (0, 1), title="Earnings announcements of S&P 100 firms, 2016-2025 (market model)")
+plt.show()
+
+#%% md
+Panel B shows that the average abnormal return is concentrated on $\tau = 0$, with a smaller positive average on $\tau = -1$ and nothing systematic afterwards. Panels C and D show why the average is a poor summary of the event: individual reactions are large in both directions, and the average of about 0.2% hides absolute reactions that typically exceed 3%. Earnings releases are informative; on average, their news is roughly balanced between good and bad.
+
+### 3.1 Inference for the CAAR
+
+The next table compares the standard error of CAAR$[0, +1]$ obtained (i) from each event's time-series variance assuming independence (equation {eq}`eq-var-ind`), (ii) from the cross-sectional dispersion, and (iii) from the cross-sectional dispersion with clustering by event date.
+
+#%% code
+c = es.car(res, (0, 1))
+N = len(c)
+se_ts = np.sqrt(c["var_car"].sum()) / N
+se_cs = c["car"].std(ddof=1) / np.sqrt(N)
+clu = inf.date_clustered_t(res, (0, 1))
+se_clu = c["car"].mean() / clu["statistic"]
+pd.DataFrame({"CAAR[0,1] (%)": 100 * c["car"].mean(),
+              "SE (%)": 100 * np.array([se_ts, se_cs, se_clu]),
+              "t": c["car"].mean() / np.array([se_ts, se_cs, se_clu])},
+             index=["time-series variance, independence", "cross-sectional", "cross-sectional, clustered by date"])
+
+#%% md
+The cross-sectional standard error is several times the time-series one. The difference is **event-induced variance**: the variance of returns on announcement days is many times the variance of an ordinary day, so a test that uses estimation-window variances (the time-series approach, or the Patell test of Session 4) grossly overstates the precision of the CAAR. Clustering by event date changes the standard error only modestly in this sample, because S&P 100 firms in different sectors report on the same day and their abnormal returns are only weakly correlated after removing the market.
+
+The following cell quantifies event-induced variance directly: the ratio of the cross-sectional variance of standardized abnormal returns on each event day to its value under the null (about one).
+
+#%% code
+sar = res["ar"] / np.sqrt(np.stack([np.diag(V) for V in res["V"]]))
+ratio = pd.Series(np.var(sar, axis=0, ddof=1), index=res["taus_evt"])
+fig, ax = plt.subplots(figsize=(9, 3.2))
+ax.bar(ratio.index, ratio.values, color=[plotting.ORANGE if t in (0, 1) else plotting.BLUE for t in ratio.index])
+ax.axhline(1, color="0.3", ls="--", lw=1)
+ax.set(title="Variance of standardized abnormal returns by event day", xlabel="Event day τ", ylabel="variance (null = 1)")
+plt.show()
+print(f"variance ratio on tau = 0: {ratio.loc[0]:.1f}")
+
+#%% md
+## 4. What the timing of releases does to the measured reaction
+
+Section 1 of Session 1 showed, for one announcement, that misdating an after-close release moves the reaction to $\tau = +1$. Across the sample the consequence is systematic. We repeat the study using the **calendar date of the release** as $\tau = 0$, as one would with a date-only calendar.
+
+#%% code
+ev_naive = ev.copy()
+ev_naive["event_date"] = timing.naive_event_day(ev["timestamp"].dt.tz_localize(None).dt.normalize(), ff.index)["event_date"]
+res_naive = es.run_event_study(ev_naive, R, ff, "market", (-260, -11), (-10, 20))
+
+fig, axes = plt.subplots(1, 2, figsize=(11, 3.8), sharey=True)
+for ax, (lab, mask) in zip(axes, [("before the open", res["events"]["timing"] == "before_open"),
+                                  ("after the close", res["events"]["timing"] == "after_close")]):
+    a = es.aar(es.subset(res, mask.to_numpy())).loc[-3:3, "aar"] * 100
+    mask_n = (res_naive["events"]["ticker"] + res_naive["events"]["timestamp"].astype(str)).isin(
+        (res["events"]["ticker"] + res["events"]["timestamp"].astype(str))[mask])
+    b = es.aar(es.subset(res_naive, mask_n.to_numpy())).loc[-3:3, "aar"] * 100
+    ax.bar(a.index - 0.2, a.values, width=0.4, label="τ = 0 from time stamp", color=plotting.BLUE)
+    ax.bar(b.index + 0.2, b.values, width=0.4, label="τ = 0 = release date", color=plotting.ORANGE)
+    ax.set(title=f"Released {lab}", xlabel="Event day τ")
+    ax.axhline(0, color="0.5", lw=0.8)
+axes[0].set_ylabel("AAR (%)"); axes[0].legend()
+fig.tight_layout(); plt.show()
+
+#%% md
+For releases before the open, the two conventions coincide. For releases after the close, the date-only convention places the reaction on $\tau = +1$, and the abnormal return attributed to the "event day" is that of the session *before* the news. A study that tested only $AR_0$ would miss most of the reaction to two in five announcements. With date-only data, the safe choice is the two-day window $[0, +1]$.
+
+The figure also shows a positive average abnormal return in the session that precedes the news ($\tau = -1$ for after-close releases, and to a lesser extent for before-open releases). Prices tend to rise ahead of scheduled announcements, a pattern often interpreted as compensation for bearing the risk of the release. Distinguishing that interpretation from leakage requires checking whether the pre-announcement return predicts the sign of the surprise, which Exercise 3.2 invites you to do.
+
+## 5. Good news and bad news
+
+{cite:t}`BallBrown1968` sorted announcements by the sign of the earnings surprise. We do the same with the surprise relative to the analyst consensus, scaled by price (`sue`).
+
+#%% code
+grp = pd.cut(res["events"]["sue"], [-np.inf, -1e-12, 1e-12, np.inf], labels=["below consensus", "in line", "above consensus"])
+fig, ax = plt.subplots(figsize=(9.5, 4.5))
+for g, col in zip(["above consensus", "in line", "below consensus"], [plotting.GREEN, "0.5", plotting.ORANGE]):
+    sub = es.subset(res, (grp == g).to_numpy())
+    plotting.plot_caar(sub, ax, label=f"{g} (N = {sub['ar'].shape[0]})", color=col)
+ax.legend(); ax.set_title("CAAR by sign of the earnings surprise")
+plt.show()
+grp.value_counts()
+
+#%% md
+Announcements that beat the consensus are followed by positive abnormal returns and those that miss by negative ones, and nearly all of the separation occurs on $\tau = 0$. Three features deserve attention.
+
+* **Beating the consensus is the norm.** About four in five firms beat the consensus. Analysts' forecasts are biased downward ahead of releases, partly because firms guide expectations down, so the market treats a beat as the expected outcome.
+* **Meeting the consensus is bad news.** Releases exactly in line with the consensus are followed by a CAAR of about $-1\%$: when beating is expected, merely meeting expectations disappoints.
+* **There is little drift in this sample.** After $\tau = +1$ the CAAR paths are nearly flat; the below-consensus group falls by a few more tenths of a percent. Post-earnings-announcement drift {cite:p}`BernardThomas1989` has been weaker for very large firms in recent decades; Session 8 measures it formally with long-horizon methods.
+
+## 6. Weighting schemes and robust summaries
+
+The CAAR weights events equally. Other weights answer other questions.
+
+* **Equal weights** estimate the reaction of the average event.
+* **Value weights**, with market capitalization measured before the event, estimate the reaction of the average dollar invested, so they answer questions about aggregate wealth effects.
+* **Precision weights**, proportional to $1/\hat\sigma^2_i$, minimize the variance of the estimate when the effect is the same for all events. Standardizing each CAR by its standard deviation, as the tests of Session 4 do, is closely related.
+* **Medians and trimmed means** reduce the influence of extreme reactions.
+
+#%% code
+c = es.car(res, (0, 1)).join(res["events"][["log_mcap"]])
+w_vw = np.exp(c["log_mcap"]).where(c["log_mcap"].notna())
+w_pr = 1 / c["var_car"]
+from scipy.stats import trim_mean
+summ = pd.Series({
+    "equal-weighted mean": c["car"].mean(),
+    "value-weighted mean (pre-event market value)": np.nansum(w_vw * c["car"]) / np.nansum(w_vw),
+    "precision-weighted mean": np.sum(w_pr * c["car"]) / np.sum(w_pr),
+    "median": c["car"].median(),
+    "5% trimmed mean": trim_mean(c["car"], 0.05),
+}) * 100
+summ.to_frame("CAR[0,1] (%)")
+
+#%% md
+The equal-weighted mean, the median and the trimmed mean tell the same story: a small positive reaction. The precision-weighted mean is smaller, because low-volatility firms, which receive more weight, react less. The value-weighted mean is negative. The next cell shows why it should be read with care.
+
+#%% code
+w = (w_vw / np.nansum(w_vw)).fillna(0)
+top10 = w.groupby(c["ticker"]).sum().sort_values(ascending=False).head(10)
+print(f"effective number of events under value weights: {1 / np.sum(w ** 2):.0f} (of {len(w)})")
+print(f"weight of the ten largest firms: {top10.sum():.0%}")
+top10.to_frame("total weight")
+
+#%% md
+Value weights put about two-fifths of the weight on ten firms, so the value-weighted mean is essentially an average over the announcements of the largest technology firms, which in this period were on average followed by small negative abnormal returns. This answers a legitimate question (did earnings news raise or lower the aggregate market value of these firms?) but it is a much noisier estimate than the equal-weighted mean, and it describes a different population of events. Divergent estimates under different weights are informative about heterogeneity: here, they say that the average positive reaction comes from the smaller members of the index.
+
+## 7. Missing data and delistings
+
+Our sample has complete data in every event window, which is unusual. In general:
+
+* returns missing **at random** (a data error, a trading halt unrelated to the news) reduce precision but not the mean; average over the events available on each day and report the count;
+* returns missing **because of the outcome** (a firm delisted after a disastrous announcement) bias the CAAR upward; include delisting returns where available and report the attrition;
+* **zero returns on non-trading days** are not abnormal returns of zero; use trade-to-trade returns for illiquid securities (Session 2).
+
+`run_event_study` drops an event with any missing return in the event window and records the reason in `res["dropped"]`, so that attrition is always visible.
+
+## 8. Summary
+
+* Document the construction of the sample step by step, and measure every characteristic before the event.
+* Align event day zero with release times. With date-only data, use $[0, +1]$.
+* The cross-sectional standard error is robust to event-induced variance, which is very large for earnings announcements, but not to correlation across events. Clustering by event date addresses the correlation that arises when events share days.
+* Choose weights to match the question: equal weights for the typical event, value weights for aggregate wealth effects.
+
+## Exercises
+
+:::{exercise} A sector study
+:label: ex-3-1
+Restrict the sample to the Information Technology sector. Plot the CAAR, and compare the cross-sectional and date-clustered standard errors of CAAR$[0, +1]$ with those of the full sample. Explain the difference.
+:::
+
+:::{solution} ex-3-1
+:class: dropdown
+```python
+it = (res["events"]["sector"] == "Information Technology").to_numpy()
+r_it = es.subset(res, it)
+plotting.plot_caar(r_it)
+print(inf.cross_sectional_t(r_it, (0, 1)), inf.date_clustered_t(r_it, (0, 1)))
+```
+Technology firms report in the same weeks and share industry news, so their abnormal returns are more correlated on common days than in the full, diversified sample. Clustering by date therefore raises the standard error more.
+:::
+
+:::{exercise} Surprise quintiles
+:label: ex-3-2
+Sort the events into quintiles of `sue` and report CAR$[0, +1]$ and $AR_{-1}$ by quintile. Is the relation between surprise and reaction linear? Does the return before the release vary with the surprise, as leakage would imply?
+:::
+
+:::{solution} ex-3-2
+:class: dropdown
+```python
+c = es.car(res, (0, 1)).join(res["events"]["sue"])
+c["ar_m1"] = es.car(res, (-1, -1))["car"]
+c["q"] = pd.qcut(c["sue"], 5, labels=False, duplicates="drop") + 1
+c.groupby("q")[["car", "ar_m1"]].mean() * 100
+```
+The reaction increases with the surprise but flattens in the extreme quintiles: very large surprises tend to be less persistent, which is the S-shaped relation documented by {cite:t}`FreemanTse1992`. Session 7 models this relation. If $AR_{-1}$ rises with the surprise quintile, some news reached prices before the release; if it is similar across quintiles, the pre-announcement return is not informative about the news.
+:::
+
+:::{exercise} Value weights from today's prices
+:label: ex-3-3
+Recompute the value-weighted CAR$[0, +1]$ using each firm's market value at the end of the sample instead of its pre-event value. Explain why this introduces look-ahead bias, and in which direction it is likely to move the estimate for a long-horizon study.
+:::
+
+:::{solution} ex-3-3
+:class: dropdown
+Weights based on current market values give more weight to firms that grew the most after the event. In a short-window study the effect on the CAAR is usually small. In a long-horizon study the same weights would overweight events followed by high returns, biasing the average upward.
+:::

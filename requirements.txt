@@ -1,0 +1,17 @@
+# Python 3.11 or later. Versions used to execute the published notebooks (Python 3.13).
+numpy==2.5.3
+pandas==3.0.5
+scipy==1.18.1
+statsmodels==0.15.0
+matplotlib==3.11.2
+yfinance==1.8.0
+arch==9.0.0
+linearmodels==7.1
+pyreadr==0.5.9
+lxml
+jupyterlab  # optional, to run the notebooks interactively
+# notebook execution and tests
+nbformat==5.11.1
+nbclient==0.11.0
+ipykernel==7.4.0
+pytest==9.1.1

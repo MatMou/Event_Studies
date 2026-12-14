@@ -1,0 +1,8 @@
+# Timeline around the public release of ChatGPT (Session 14). Times are US Eastern.
+# ChatGPT: OpenAI blog post "Introducing ChatGPT", 30 November 2022 (released during the US trading day; exact time not used).
+# Powell: Federal Reserve Board, "Inflation and the Labor Market", remarks at the Brookings Institution, for release on delivery 1:30 p.m. EST.
+# Employment Situation for November 2022: Bureau of Labor Statistics, released 2 December 2022 at 8:30 a.m.
+timestamp,event,kind
+2022-11-30 12:00,ChatGPT research preview released by OpenAI,event
+2022-11-30 13:30,Federal Reserve Chair Powell speech at the Brookings Institution,confounder
+2022-12-02 08:30,US employment report for November 2022,confounder

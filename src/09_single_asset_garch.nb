@@ -1,0 +1,243 @@
+#%% md
+# Session 9. One asset, many events: dummy regressions and GARCH
+
+Many questions concern one security or market exposed to a recurring event: how does the stock market react to monetary policy announcements, how do oil prices react to OPEC meetings, how does a currency react to inflation releases? There is no cross-section to average over. Instead, the events are spread through a single time series, and the natural tool is a time-series regression with event dummies. Because such series have strongly time-varying volatility, and because events often change volatility themselves, we extend the regression to a GARCH model with event dummies in both the mean and the variance equations.
+
+**Learning objectives.**
+
+1. Estimate abnormal returns with event dummies and explain their equivalence with the two-step approach.
+2. Measure event effects on the mean and on the variance of returns.
+3. Estimate a GARCH(1,1) model with event dummies by quasi-maximum likelihood and interpret its parameters.
+4. Standardize abnormal returns by conditional volatility and test them across events.
+
+**Key readings.** {cite:t}`Karafiath1988`; {cite:t}`Salinger1992`; {cite:t}`Bollerslev1986`; {cite:t}`BollerslevWooldridge1992`; {cite:t}`Savickas2003`; {cite:t}`LuccaMoench2015`; {cite:t}`SavorWilson2013`.
+
+#%% code
+import sys, pathlib, warnings
+ROOT = next(p for p in [pathlib.Path.cwd(), *pathlib.Path.cwd().parents] if (p / "eventstudy").is_dir())
+sys.path.insert(0, str(ROOT))
+warnings.filterwarnings("ignore", category=FutureWarning)
+
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import statsmodels.api as sm
+from scipy import stats
+import eventstudy as es
+from eventstudy import data, timing, plotting, volatility
+
+plotting.set_style()
+pd.options.display.float_format = "{:.4f}".format
+
+#%% md
+## 1. The data: FOMC announcements and the S&P 500
+
+The Federal Open Market Committee (FOMC) releases its policy statement at 14:00 New York time at the end of each scheduled meeting, eight times a year. The event list in `data/events/fomc_announcements.csv` contains every statement from January 2015 to December 2026, taken from the Federal Reserve Board's meeting calendars, including the two unscheduled statements of March 2020. The outcome is the daily return of the S&P 500 total-return index.
+
+#%% code
+fomc = data.load_event_file("fomc_announcements")
+r = data.load_returns(["^SP500TR"])["^SP500TR"].dropna() * 100        # percent
+cal = r.index
+ts = pd.to_datetime(fomc["timestamp"]).dt.tz_localize("America/New_York")
+al = timing.event_day(ts, cal)
+fomc["event_date"] = al["event_date"].to_numpy()
+fomc["timing"] = al["timing"].to_numpy()
+fomc = fomc[fomc["event_date"].notna()]
+print(f"{len(fomc)} statements; return series {cal[0].date()} to {cal[-1].date()} ({len(r)} days)")
+fomc[fomc["unscheduled"]][["timestamp", "timing", "event_date"]]
+
+#%% md
+The statement of Sunday 15 March 2020 is mapped to Monday 16 March, the first session after it, and the statement of 3 March 2020 at 10:00 to the same day. Scheduled statements come out during the session, at 14:00, so the daily close-to-close return on the meeting day contains both the morning before the release and the reaction to it.
+
+## 2. Event dummies
+
+With $D_{kt} = 1$ on day $t = \tau_k + j$ for event $k$, the regression
+
+$$
+R_t = \mu + \sum_{j \in \{-1, 0, 1\}} \gamma_j D^{(j)}_t + \varepsilon_t
+$$ (eq-dummy)
+
+estimates the average abnormal return on the day before ($\gamma_{-1}$), on ($\gamma_0$) and after ($\gamma_1$) the announcement, relative to the mean return on other days. For a single index there is no market factor; with a stock or a portfolio one would add $\beta R_{mt}$.
+
+**Equivalence with the two-step approach** {cite:p}`Karafiath1988,Salinger1992`. If each event day has its own dummy, the coefficient on that dummy equals the prediction error of a model estimated on the non-event days only. The dummy approach is therefore the same estimator, written as one regression, and it delivers correct standard errors for the abnormal returns without further work. The next cell verifies the equivalence on the FOMC days.
+
+#%% code
+D_each = pd.DataFrame(0.0, index=cal, columns=[f"e{k}" for k in range(len(fomc))])
+for k, d in enumerate(fomc["event_date"]):
+    D_each.loc[d, f"e{k}"] = 1.0
+fit_each = sm.OLS(r, sm.add_constant(D_each)).fit()
+two_step = r.loc[fomc["event_date"]].to_numpy() - r.drop(fomc["event_date"]).mean()
+print("max |dummy coefficient - two-step abnormal return| =", np.abs(fit_each.params.iloc[1:].to_numpy() - two_step).max())
+
+#%% md
+Pooling the events into one dummy per relative day gives the average effect:
+
+#%% code
+def rel_dummies(dates, js=(-1, 0, 1)):
+    pos = pd.Series(np.arange(len(cal)), index=cal)
+    D = pd.DataFrame(0.0, index=cal, columns=[f"d{j:+d}" for j in js])
+    for d in dates:
+        p = pos[d]
+        for j in js:
+            if 0 <= p + j < len(cal):
+                D.iloc[p + j, D.columns.get_loc(f"d{j:+d}")] = 1.0
+    return D
+
+D = rel_dummies(fomc["event_date"])
+ols = sm.OLS(r, sm.add_constant(D)).fit()
+hac = sm.OLS(r, sm.add_constant(D)).fit(cov_type="HAC", cov_kwds={"maxlags": 5})
+pd.DataFrame({"coef (% per day)": ols.params, "OLS t": ols.tvalues, "HAC t": hac.tvalues})
+
+#%% md
+The coefficients compare average returns on the days around statements with the average on other days. The day before a statement has an average return about 0.2 percentage points above normal, with a $t$ statistic of 1.7 (1.4 with HAC errors); the statement day itself is slightly below normal and insignificant. {cite:t}`LuccaMoench2015` found that, from 1994 to 2011, US stocks earned large returns in the 24 hours *before* scheduled announcements. Our design differs (close-to-close returns, and a later period), so the results speak to whether a daily announcement-day premium is visible in 2015 to 2026, not to their intraday finding. Session 10 uses intraday data to separate the pre-announcement drift from the reaction.
+
+Both sets of $t$ statistics assume that the variance of returns is the same on FOMC days as on other days, apart from the HAC correction for general heteroskedasticity. The next section tests that assumption.
+
+## 3. Do announcements change volatility?
+
+#%% code
+absr = r.abs()
+by = pd.DataFrame({"mean |R| (%)": [absr.drop(fomc["event_date"]).mean(), absr.loc[fomc["event_date"]].mean()],
+                   "sd of R (%)": [r.drop(fomc["event_date"]).std(), r.loc[fomc["event_date"]].std()]},
+                  index=["other days", "FOMC days"])
+by
+
+#%% md
+The comparison of raw volatility is misleading for two reasons. First, volatility clusters: the March 2020 statements came in the most volatile weeks since 2008 and dominate the FOMC-day standard deviation. Second, a fair comparison asks whether an FOMC day is more volatile than an ordinary day *in the same volatility regime*. A GARCH model answers that question.
+
+## 4. GARCH(1,1) with event dummies
+
+The model is
+
+$$
+\begin{aligned}
+R_t &= \mu + \sum_j \gamma_j D^{(j)}_t + \varepsilon_t, \qquad \varepsilon_t \mid \mathcal F_{t-1} \sim N(0, h_t),\\
+h_t &= g_t + \sum_j \delta_j D^{(j)}_t, \qquad g_t = \omega + \alpha\, \varepsilon^2_{t-1} + \beta\, g_{t-1}.
+\end{aligned}
+$$ (eq-garchx)
+
+The baseline variance $g_t$ follows a GARCH(1,1) process {cite:p}`Bollerslev1986`. The event dummies shift the variance of the event day by $\delta_j$ without feeding into later days, so $\delta_0$ is the extra variance of an announcement day relative to an ordinary day with the same baseline. Parameters are estimated by Gaussian quasi-maximum likelihood; standard errors are the robust sandwich of {cite:t}`BollerslevWooldridge1992`, which remains valid when the innovations are not normal.
+
+The popular `arch` package does not allow regressors in the variance equation, so the course toolkit implements the model in `volatility.garchx_fit`; its unit tests check it against `arch` for the model without dummies and on simulated data with a known variance shift.
+
+#%% code
+g_mean = volatility.garchx_fit(r, X_mean=D)
+g_both = volatility.garchx_fit(r, X_mean=D, X_var=D[["d+0"]])
+tab = pd.concat({"dummies in the mean": volatility.summary_table(g_mean),
+                 "dummies in the mean and variance": volatility.summary_table(g_both)}, axis=1)
+print(f"log likelihood: {g_mean['loglik']:.1f} (mean only) vs {g_both['loglik']:.1f} (mean and variance); "
+      f"converged: {g_mean['converged']}, {g_both['converged']}")
+tab.round(4)
+
+#%% code
+lr = 2 * (g_both["loglik"] - g_mean["loglik"])
+print(f"likelihood-ratio statistic for delta_0 = 0: {lr:.2f}")
+print(f"persistence alpha + beta = {g_both['params']['alpha'] + g_both['params']['beta']:.3f}")
+h_avg = g_both["h"].drop(fomc["event_date"]).mean()
+print(f"average conditional variance on other days: {h_avg:.3f}; estimated extra variance on FOMC days: {g_both['params']['var:d+0']:.3f}")
+
+#%% md
+Read the table in three steps.
+
+1. **Volatility dynamics.** The persistence $\alpha + \beta$ is close to one, as usual for daily equity returns: shocks to volatility die out slowly.
+2. **Variance effect.** The coefficient $\delta_0$ measures the additional variance on announcement days, to be compared with the average conditional variance of ordinary days printed above. The likelihood-ratio statistic tests $\delta_0 = 0$; because $\delta_0 = 0$ is not on the boundary of the parameter space (the shift may be negative), it has an approximate $\chi^2_1$ distribution.
+3. **Mean effect.** Once the model accounts for the volatility regime of each announcement, the statement-day coefficient moves from about $-0.15$ (OLS) to about zero: the negative OLS average was driven by statements in turbulent periods, which the GARCH likelihood down-weights. An announcement during a calm period weighs more than one during a crisis.
+
+The two tests of $\delta_0$ disagree: the likelihood-ratio statistic of about 6 would reject at the 5% level, while the robust $t$ statistic of about 1.2 does not. The likelihood-ratio test is only valid if the normal likelihood is correct, and daily returns have much fatter tails than the normal distribution. The robust (sandwich) Wald statistic remains valid under quasi-maximum likelihood, so it is the one to trust. The point estimate says that announcement days carry about 20% more variance than ordinary days in the same regime, but the evidence is not strong.
+
+#%% code
+fig, ax = plt.subplots(figsize=(11, 3.8))
+vol = np.sqrt(g_both["h"])
+ax.plot(vol, color=plotting.BLUE, lw=0.8, label="conditional volatility (% per day)")
+for d in fomc["event_date"]:
+    ax.axvline(d, color=plotting.ORANGE, lw=0.5, alpha=0.5)
+ax.set(title="S&P 500 conditional volatility and FOMC statement days (orange)", ylabel="% per day")
+ax.legend(loc="upper left"); plt.show()
+
+#%% md
+## 5. Standardized abnormal returns across events
+
+An alternative that keeps the event-by-event logic of the earlier sessions is to standardize each announcement-day abnormal return by the conditional volatility *predicted for that day* {cite:p}`Savickas2003`. We use the baseline variance $g_t$ of the model without event effects in the variance, so that standardization does not use the event itself, and then treat the standardized returns of the 97 announcements as a cross-section:
+
+$$
+z_k = \frac{R_{\tau_k} - \hat\mu}{\sqrt{\hat g_{\tau_k}}}, \qquad t = \frac{\bar z}{s_z / \sqrt K}.
+$$
+
+The cross-sectional standard deviation $s_z$ makes the test robust to an increase in variance on event days, exactly like the BMP test.
+
+#%% code
+base = volatility.garchx_fit(r)                          # GARCH without any event dummy
+z = ((r - base["params"]["const"]) / np.sqrt(base["h"])).loc[fomc["event_date"]]
+t_z = z.mean() / (z.std(ddof=1) / np.sqrt(len(z)))
+print(f"K = {len(z)} announcements: mean z = {z.mean():.3f}, sd of z = {z.std(ddof=1):.3f}, t = {t_z:.2f}, "
+      f"p = {2 * stats.t.sf(abs(t_z), len(z) - 1):.3f}")
+print(f"variance of z on announcement days relative to 1: {z.var(ddof=1):.2f}")
+
+#%% md
+The variance of $z$ on announcement days is a direct measure of event-induced variance after conditioning on the volatility regime. A value of about 1.4 means that statement days are around 40% more variable than the model predicts for an ordinary day, the same order of magnitude as the GARCH estimate of $\delta_0$. The mean standardized return is negative and insignificant.
+
+## 6. Has the effect changed over time?
+
+#%% code
+rows = []
+for lab, mask in [("2015-2019", fomc["event_date"].dt.year <= 2019), ("2020-2026", fomc["event_date"].dt.year >= 2020),
+                  ("with projections (SEP)", fomc["sep"]), ("without projections", ~fomc["sep"])]:
+    Dm = rel_dummies(fomc.loc[mask, "event_date"], js=(0,))
+    g = volatility.garchx_fit(r, X_mean=Dm, X_var=Dm)
+    rows.append({"subsample": lab, "K": int(mask.sum()), "gamma_0 (%)": g["params"]["d+0"], "t": g["tstat"]["d+0"],
+                 "delta_0": g["params"]["var:d+0"], "t (delta)": g["tstat"]["var:d+0"]})
+pd.DataFrame(rows).set_index("subsample")
+
+#%% md
+Subsample estimates are noisy with about 50 events each, so differences between them must be large to be meaningful. The variance effect differs between periods: from 2015 to 2019, statement days were if anything *calmer* than predicted ($\delta_0 < 0$, $t \approx -2.1$), whereas from 2020 onwards they were more volatile ($t \approx 2.0$). A plausible reading is that the pandemic response and the 2022 to 2023 tightening cycle made each statement more informative than the gradual policy of the late 2010s. Meetings with and without economic projections show similar effects, so the "dot plot" does not appear to add measurable volatility at the daily frequency.
+
+## 7. Summary
+
+* With one asset and many events, regress returns on event dummies. One dummy per event day reproduces the two-step abnormal returns exactly.
+* Events change variance as well as means. A GARCH model with event dummies in the variance equation measures the variance effect conditional on the volatility regime.
+* Standardizing announcement-day returns by predicted conditional volatility and testing across events combines the time-series model with the cross-sectional logic of the BMP test.
+* Daily data blur what happens within the announcement day. Session 10 turns to intraday data.
+
+## Exercises
+
+:::{exercise} Ten-year Treasury yields
+:label: ex-9-1
+Repeat the analysis with the daily change in the ten-year Treasury yield (FRED series DGS10, in basis points) as the outcome. Is the variance effect larger or smaller than for equities, relative to normal days?
+:::
+
+:::{solution} ex-9-1
+:class: dropdown
+```python
+y = data.load_fred("DGS10")["DGS10"].dropna().diff().mul(100).loc["2015":].dropna()
+cal_y = y.index
+d_y = timing.event_day(ts, cal_y)["event_date"].dropna()
+D_y = pd.DataFrame({"d0": y.index.isin(d_y).astype(float)}, index=y.index)
+volatility.summary_table(volatility.garchx_fit(y, X_mean=D_y, X_var=D_y))
+```
+Monetary policy news is the primary driver of Treasury yields, so the variance on announcement days relative to ordinary days is typically larger for yields than for the stock market. Session 13 develops fixed-income event studies.
+:::
+
+:::{exercise} A persistent variance shift
+:label: ex-9-2
+In `volatility.garchx_fit`, the variance shift is transitory. Write down the alternative model in which the dummy enters $g_t$ directly (so the extra variance feeds into later days through $\beta$). How would you interpret $\delta$ in that model, and why is the transitory version easier to interpret?
+:::
+
+:::{solution} ex-9-2
+:class: dropdown
+If $g_t = \omega + \alpha\varepsilon^2_{t-1} + \beta g_{t-1} + \delta D_t$, the shift raises the variance on the event day by $\delta$ and on day $t+s$ by $\beta^s\delta$, so the total effect is $\delta/(1-\beta)$, spread over many days. The transitory version isolates the announcement day, which matches the question "is an announcement day more volatile than an ordinary day?".
+:::
+
+:::{exercise} Unscheduled statements
+:label: ex-9-3
+Re-estimate the GARCH model excluding the two unscheduled statements of March 2020. How sensitive are $\gamma_0$ and $\delta_0$ to these two events? Why might unscheduled announcements belong to a different population of events?
+:::
+
+:::{solution} ex-9-3
+:class: dropdown
+```python
+sched = fomc[~fomc["unscheduled"]]
+Ds = rel_dummies(sched["event_date"], js=(0,))
+volatility.summary_table(volatility.garchx_fit(r, X_mean=Ds, X_var=Ds))
+```
+Unscheduled actions are taken in response to extraordinary conditions; the information they reveal concerns the state of the economy as much as policy, and their timing is endogenous. Pooling them with scheduled meetings mixes two kinds of events.
+:::

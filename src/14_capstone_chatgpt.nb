@@ -1,0 +1,269 @@
+#%% md
+# Session 14. Capstone: the public release of ChatGPT
+
+This capstone applies the course to a single research question from start to finish, following the reporting checklist in the appendix. On 30 November 2022 OpenAI released ChatGPT as a free research preview. Did the release change the market's valuation of firms whose business would gain or lose from generative AI?
+
+The event is attractive and difficult at once. It is precisely dated and it came as a surprise to most investors. But it affected a set of firms on the **same day** (Sessions 4 to 6), its significance was understood only gradually (Session 8), and the same afternoon brought a major **confounding event**: a speech by the Chair of the Federal Reserve that moved technology stocks sharply (Session 11). Each design choice below responds to one of these problems.
+
+**Key readings.** {cite:t}`EisfeldtSchubertZhang2023`; {cite:t}`KolariPynnonen2010,KolariPynnonen2011`; {cite:t}`McWilliamsSiegel1997`.
+
+#%% code
+import sys, pathlib, warnings
+ROOT = next(p for p in [pathlib.Path.cwd(), *pathlib.Path.cwd().parents] if (p / "eventstudy").is_dir())
+sys.path.insert(0, str(ROOT))
+warnings.filterwarnings("ignore", category=FutureWarning)
+
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+from scipy import stats
+import eventstudy as es
+from eventstudy import data, plotting, inference as inf
+
+plotting.set_style()
+pd.options.display.float_format = "{:.4f}".format
+
+#%% md
+## 1. Research design, fixed before looking at returns
+
+**Hypotheses.** (H1) Firms that supply the computing infrastructure for generative AI ("compute") earned positive abnormal returns after the release. (H2) Firms whose output generative AI can substitute ("substitute": homework help, freelance writing and coding marketplaces, online courses, stock images) earned negative abnormal returns. Both are measured relative to a control group of large technology firms without a direct exposure.
+
+**Sample.** Twenty-one US-listed firms, classified using information available before the event (`data/events/capstone_ai_firms.csv`, with a rationale for each firm). The classification is a judgement call, so the robustness section drops each firm in turn and reclassifies the most ambiguous one.
+
+**Event day and windows.** The release came during the US trading day of Wednesday 30 November 2022, so $\tau = 0$ is 30 November. Because the significance of the release was understood over days and weeks (one million users within five days), the primary windows are $[0, +1]$ and $[0, +9]$ (two weeks), with $[0, 0]$ reported for completeness.
+
+**Normal-return models.** (i) the market model with the CRSP value-weighted market; (ii) the market model augmented with the daily change in the two-year Treasury yield, which absorbs each group's sensitivity to interest-rate news; (iii) the Fama-French five-factor model.
+
+**Inference.** All firms share the event day, so firm-level tests that assume independence are invalid (Session 6). The primary tests are on **portfolios**: equally weighted group portfolios and long-short differences between groups, whose residual variance contains the co-movement of their members. Statistical significance is judged against (a) the prediction-error variance of the portfolio's normal-return model and (b) the empirical distribution of the same statistic on 200 placebo dates in 2021 and 2022. Firm-level Kolari-Pynnönen and GRANK tests are reported as a check.
+
+**Confounders.** At 13:30 on the event day, the Chair of the Federal Reserve signalled a slowdown in rate increases; the S&P 500 rose 3.1% and the Nasdaq more. The employment report followed on 2 December (`data/events/capstone_timeline.csv`). The rate-augmented model and the long-short design address the speech: both groups and the control group are technology firms whose valuations are sensitive to interest rates, and the long-short portfolios difference out the common component.
+
+#%% code
+firms = data.load_event_file("capstone_ai_firms")
+timeline = data.load_event_file("capstone_timeline")
+print(firms.groupby("group")["ticker"].apply(list).to_string())
+timeline
+
+#%% code
+R = data.load_returns(firms["ticker"].tolist())
+ff = data.load_ff_factors()
+dy2 = data.load_fred(["DGS2"])["DGS2"].diff().mul(100).rename("dy2")       # basis points
+F = ff.join(dy2, how="left")
+F["dy2"] = F["dy2"].fillna(0.0)                                          # bond-market holidays: no change
+day0 = pd.Timestamp("2022-11-30")
+print("coverage:", R.loc["2021-06":"2023-01"].notna().all().to_dict())
+
+#%% md
+**A data check before anything else.** Getty Images began trading in July 2022 after a merger with a special-purpose acquisition company, and the data contain no usable returns for it in the estimation window. The event study drops it with a recorded reason. We keep the classification as it was fixed, report the drop, and note that the substitute group has five firms instead of six.
+
+## 2. Firm-level abnormal returns
+
+#%% code
+events = firms.assign(event_date=day0)
+res = {}
+res["market"] = es.run_event_study(events, R, F, "market", (-260, -11), (-10, 20))
+res["market + rates"] = es.run_event_study(events, R, F, "custom", (-260, -11), (-10, 20), factor_cols=["mkt", "dy2"])
+res["FF5"] = es.run_event_study(events, R, F, "ff5", (-260, -11), (-10, 20))
+print(res["market"]["dropped"][["ticker", "reason"]].to_string(index=False))
+
+rows = []
+for m, r in res.items():
+    c = es.car(r, (0, 1)).join(r["events"][["group"]])
+    c9 = es.car(r, (0, 9))
+    rows.append(pd.DataFrame({"model": m, "ticker": c["ticker"], "group": c["group"],
+                              "CAR[0,1] (%)": 100 * c["car"], "CAR[0,9] (%)": 100 * c9["car"]}))
+firm_cars = pd.concat(rows)
+firm_cars[firm_cars["model"] == "market + rates"].sort_values(["group", "CAR[0,9] (%)"]).set_index("ticker").round(2)
+
+#%% code
+summary = firm_cars.groupby(["model", "group"])[["CAR[0,1] (%)", "CAR[0,9] (%)"]].mean().unstack("group")
+summary.round(2)
+
+#%% md
+The group averages are the raw material, not the result. Before interpreting them, look at what the rate-augmented model does. On 30 November the two-year yield fell by about 10 basis points. The estimated sensitivities to the yield, in the table below, are small for the compute and control groups and negative for the substitute group, whose small, unprofitable growth firms gain when yields fall. The rate factor therefore changes the substitute group's abnormal returns most, and the compute and control groups' little. The group-level CARs over $[0, +9]$ also show how much the benchmark matters: the substitute group's average ranges from about $-1.5\%$ (market model) to $-6\%$ (five factors), because these firms load heavily on the size and profitability factors.
+
+#%% code
+coef = res["market + rates"]["events"][["ticker", "group", "mkt", "dy2"]]
+print(f"change in the two-year yield on 30 Nov 2022: {dy2.loc[day0]:.0f} bp")
+(coef.groupby("group")[["mkt", "dy2"]].mean() * [1, 100]).rename(
+    columns={"mkt": "market beta", "dy2": "return (%) per +1 bp in the 2y yield"})
+
+#%% md
+## 3. Portfolio tests
+
+We form three equally weighted portfolios (compute, substitute, control) and two long-short portfolios (compute minus control, substitute minus control). Each portfolio is treated as a single security: its normal-return model is estimated on $[-260, -11]$, and its CAR is tested with the prediction-error variance of that model.
+
+#%% code
+grp_tk = firms.groupby("group")["ticker"].apply(list)
+ok = [t for t in firms["ticker"] if t in set(res["market"]["events"]["ticker"])]
+P = pd.DataFrame({g: R[[t for t in grp_tk[g] if t in ok]].mean(axis=1) for g in ["compute", "substitute", "control"]})
+P["compute - control"] = P["compute"] - P["control"]
+P["substitute - control"] = P["substitute"] - P["control"]
+P["compute - substitute"] = P["compute"] - P["substitute"]
+pev = pd.DataFrame({"ticker": P.columns, "event_date": day0})
+
+def port_table(model, **kw):
+    r = es.run_event_study(pev, P, F, model, (-260, -11), (-10, 20), **kw)
+    out = {}
+    for w in [(0, 0), (0, 1), (0, 9)]:
+        c = es.car(r, w).set_index("ticker")
+        out[str(w)] = pd.DataFrame({"CAR (%)": 100 * c["car"], "t": c["scar"]})
+    return pd.concat(out, axis=1), r
+
+tab_mm, r_mm = port_table("market")
+tab_rt, r_rt = port_table("custom", factor_cols=["mkt", "dy2"])
+tab_f5, r_f5 = port_table("ff5")
+print("Market model + change in the two-year yield (primary specification)")
+tab_rt.round(2)
+
+#%% code
+pd.concat({"market model": tab_mm.xs("CAR (%)", axis=1, level=1), "market + rates": tab_rt.xs("CAR (%)", axis=1, level=1),
+           "FF5": tab_f5.xs("CAR (%)", axis=1, level=1)}, axis=1).round(2)
+
+#%% md
+### 3.1 An empirical null from placebo dates
+
+The $t$ statistics above use the portfolio's residual variance from the estimation window, which understates the variance of an unusually volatile week (Session 4). An empirical null avoids that assumption: we repeat the identical procedure on 200 placebo event dates between January 2021 and October 2022, and ask how often the long-short CAR is as extreme as on the event.
+
+#%% code
+cal = F.dropna(subset=["mkt"]).index
+cand = cal[(cal >= "2021-01-04") & (cal <= "2022-10-14")]
+rng = np.random.default_rng(14)
+placebo = pd.DatetimeIndex(np.sort(rng.choice(cand, 200, replace=False)))
+pl_ev = pd.DataFrame([(t, d) for d in placebo for t in ["compute - control", "substitute - control", "compute - substitute"]],
+                     columns=["ticker", "event_date"])
+r_pl = es.run_event_study(pl_ev, P, F, "custom", (-260, -11), (-10, 20), factor_cols=["mkt", "dy2"], min_estimation_obs=240)
+rows = []
+for w in [(0, 1), (0, 9)]:
+    c_pl = es.car(r_pl, w)
+    c_ev = es.car(r_rt, w).set_index("ticker")
+    for t in ["compute - control", "substitute - control", "compute - substitute"]:
+        null = c_pl.loc[c_pl["ticker"] == t, "car"].to_numpy()
+        x = c_ev.loc[t, "car"]
+        rows.append({"portfolio": t, "window": str(w), "event CAR (%)": 100 * x,
+                     "placebo sd (%)": 100 * null.std(ddof=1),
+                     "share of placebos with |CAR| at least as large": np.mean(np.abs(null - null.mean()) >= abs(x - null.mean()))})
+emp = pd.DataFrame(rows).set_index(["portfolio", "window"])
+print(f"placebo dates retained: {r_pl['ar'].shape[0] // 3}")
+emp.round(3)
+
+#%% code
+fig, axes = plt.subplots(1, 3, figsize=(12, 3.4), sharey=True)
+c_pl = es.car(r_pl, (0, 9))
+c_ev = es.car(r_rt, (0, 9)).set_index("ticker")
+for ax, t in zip(axes, ["compute - control", "substitute - control", "compute - substitute"]):
+    null = 100 * c_pl.loc[c_pl["ticker"] == t, "car"]
+    ax.hist(null, bins=30, color=plotting.SKY, edgecolor="white")
+    ax.axvline(100 * c_ev.loc[t, "car"], color=plotting.ORANGE, lw=2, label="30 Nov 2022")
+    ax.set(title=t, xlabel="CAR[0,9] (%)")
+axes[0].set_ylabel("placebo dates"); axes[0].legend()
+fig.suptitle("Event CAR against 200 placebo dates (market model with rate factor)", fontweight="bold")
+fig.tight_layout(); plt.show()
+
+#%% md
+### 3.2 Firm-level tests robust to a common event day
+
+#%% code
+r_prim = res["market + rates"]
+rows = {}
+for g in ["compute", "substitute", "control"]:
+    sub = es.subset(r_prim, (r_prim["events"]["group"] == g).to_numpy())
+    for w in [(0, 1), (0, 9)]:
+        t = inf.test_table(sub, w, tests=["cs", "kp", "grank"])
+        rows[(g, str(w))] = t["statistic"].round(2).to_dict() | {"N": int(t["n"].iloc[0])}
+pd.DataFrame(rows).T
+
+#%% md
+With six or seven firms per group, the firm-level tests have little power, and the cross-sectional $t$ is not valid with a common event day. They are reported to show that conclusions do not depend on the portfolio construction, not as independent evidence.
+
+## 4. Robustness
+
+#%% code
+def ls_car(tickers_by_group, w=(0, 9), long="compute", short="control"):
+    p = R[tickers_by_group[long]].mean(axis=1) - R[tickers_by_group[short]].mean(axis=1)
+    r = es.run_event_study(pd.DataFrame({"ticker": ["ls"], "event_date": [day0]}), p.rename("ls").to_frame(), F,
+                           "custom", (-260, -11), (-10, 20), factor_cols=["mkt", "dy2"])
+    return 100 * es.car(r, w)["car"].iloc[0]
+
+base = {g: [t for t in grp_tk[g] if t in ok] for g in grp_tk.index}
+rows = []
+for side in ["compute", "substitute"]:
+    for t in base[side] + base["control"]:
+        mod = {g: [x for x in v if x != t] for g, v in base.items()}
+        rows.append({"long side": side, "dropped": t, "CAR[0,9] (%)": ls_car(mod, long=side)})
+loo = pd.DataFrame(rows)
+print("leave-one-out range of CAR[0,9] for each long-short portfolio (%):")
+print(loo.groupby("long side")["CAR[0,9] (%)"].agg(["min", "max"]).round(2))
+
+alt = {g: list(v) for g, v in base.items()}
+alt["compute"] = [t for t in alt["compute"] if t != "GOOGL"]
+alt["substitute"] = alt["substitute"] + ["GOOGL"]
+print(f"\nGOOGL moved from compute to substitute: compute-control {ls_car(alt):.2f}%, "
+      f"substitute-control {ls_car(alt, long='substitute'):.2f}%")
+
+#%% md
+## 5. Results and interpretation
+
+The cell below collects the numbers that the conclusion rests on, so that the text can be checked against the data.
+
+#%% code
+key = tab_rt.xs("CAR (%)", axis=1, level=1)
+print("Primary specification (market model + 2y yield), long-short CARs in %:")
+print(key.loc[["compute - control", "substitute - control", "compute - substitute"]].round(2).to_string())
+print("\nEmpirical p-values (share of placebo dates at least as extreme):")
+print(emp["share of placebos with |CAR| at least as large"].round(3).to_string())
+
+#%% md
+**What the evidence shows.** Read the primary specification and the empirical null together.
+
+* **Directions are as hypothesized, over two weeks.** Over $[0, +9]$, compute firms outperformed the control group by about 2 percentage points and substitute firms underperformed it by about 3, so the compute-minus-substitute spread is about 5.5 points. NVIDIA alone gained about 13% relative to its normal return, while Chegg and Fiverr fell by about 5%. Over the first two days there is no consistent pattern.
+* **None of it is statistically distinguishable from an ordinary fortnight.** Small portfolios of volatile firms routinely diverge by several percentage points over two weeks: the placebo standard deviation of the compute-minus-substitute CAR over $[0, +9]$ is about 8 points, and more than half of the placebo dates produce a larger absolute spread. The parametric $t$ statistics and the firm-level Kolari-Pynnönen and GRANK tests agree.
+* **The signs survive robustness checks, the magnitudes do not.** Leave-one-out estimates keep the signs of the two long-short CARs; moving Alphabet to the substitute group changes little. The five-factor model shifts the substitute group's CAR substantially.
+* **Consistency with the literature.** {cite:t}`EisfeldtSchubertZhang2023` find a significant repricing over the same two weeks using all listed firms. Their power comes from the cross-section of thousands of firms; ours is limited by twenty hand-picked ones. A null result from a small design is uninformative about the existence of the effect, and the right conclusion is about power, not about ChatGPT.
+
+**What it does not show.** Three limitations bound the conclusions.
+
+1. **Small, hand-classified groups.** Each group contains six or seven firms classified by judgement. {cite:t}`EisfeldtSchubertZhang2023` measure exposure for all listed firms from the occupational composition of their workforces and find that an "artificial minus human" portfolio earned about 5% in the two weeks after the release. Their exposure measure concerns labour substitution inside firms, which differs from our product-market classification: a firm can employ many exposed workers and still benefit.
+2. **One event, one fortnight.** With a single event date, every result is one draw. The placebo distribution shows how unusual that draw is relative to ordinary fortnights, but not whether something else that happened in the same fortnight caused it. The employment report of 2 December, for example, falls inside $[0, +9]$.
+3. **Anticipation and diffusion.** Large language models were known to specialists before the release, and the market's understanding evolved over months (the release of GPT-4 in March 2023 and NVIDIA's results in May 2023 were further milestones). A two-week window captures only the first stage.
+
+**Conclusion.** In the two weeks after its release, ChatGPT was followed by abnormal returns of the hypothesized sign for compute and substitute firms. With twenty firms and a single event date, these returns are within the range of ordinary fortnights, and the study cannot reject the null hypothesis. A defensible report states exactly this, together with the long-short CARs, their placebo-based significance, their sensitivity to the classification and the benchmark, and the confounders that the design addresses and those it does not. It also says what a more powerful design would need: an exposure measure for the full cross-section of firms. That is the standard to which any event study in this course, and beyond it, should be held.
+
+## 6. Course summary
+
+| Session | Question it answers |
+|---|---|
+| 1 | What is an abnormal return, and when does the event happen? |
+| 2 | What would the return have been without the event? |
+| 3 | How do we build a sample and aggregate across events? |
+| 4-6 | Is the average reaction different from zero, and which test can we trust? |
+| 7 | Why do some events move prices more than others? |
+| 8 | Does anything happen after the announcement? |
+| 9 | How do we study one asset exposed to many events? |
+| 10 | How precisely can we date the reaction, and in which market? |
+| 11 | What if the event was anticipated, confounded or chosen? |
+| 12 | What if the market model is the wrong counterfactual? |
+| 13 | How do bond and credit markets react? |
+| 14 | How do all the pieces fit in one study? |
+
+## Exercises
+
+:::{exercise} Your own capstone
+:label: ex-14-1
+Choose another dated technology event (for example the release of GPT-4 on 14 March 2023, or a major product announcement), define groups before looking at returns, and repeat the whole design: models, portfolio tests, placebo distribution and robustness. Write a one-page report following the reporting checklist in the appendix.
+:::
+
+:::{solution} ex-14-1
+:class: dropdown
+There is no single answer. A good report states the hypotheses and design before the results, identifies confounding news in the windows (for GPT-4, the failure of Silicon Valley Bank a few days earlier dominated markets), uses portfolio-level inference for same-day events, and reports placebo-based significance and leave-one-out sensitivity.
+:::
+
+:::{exercise} Value-weighted portfolios
+:label: ex-14-2
+Repeat the portfolio tests with value-weighted group portfolios, using market values measured at the end of October 2022 (shares outstanding from `data.load_shares_outstanding` times price). How do the results change, and why might the largest compute firms dominate?
+:::
+
+:::{solution} ex-14-2
+:class: dropdown
+Value weights put most of the compute portfolio on Microsoft, Alphabet, Amazon and NVIDIA. If the reaction was concentrated in smaller, purer AI plays or in NVIDIA alone, the value-weighted and equal-weighted results diverge; reporting both shows whose valuations moved.
+:::

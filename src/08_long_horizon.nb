@@ -1,0 +1,244 @@
+#%% md
+# Session 8. Long-horizon event studies
+
+Do prices continue to move in the direction of the news for weeks or months after an event? Questions about post-event drift, the long-run performance of issuers and acquirers, or the slow diffusion of information require abnormal returns measured over long horizons. Every problem that is negligible over two days becomes first-order over sixty or 250: compounding, the model of expected returns, skewness, and the overlap of event windows in calendar time. This session develops the two main approaches, buy-and-hold abnormal returns in event time and portfolio regressions in calendar time, and applies them to post-earnings-announcement drift.
+
+**Learning objectives.**
+
+1. Define CARs and BHARs over long horizons and explain how compounding separates them.
+2. Explain the bad-model problem and measure how much the benchmark matters.
+3. Test mean BHARs with conventional, skewness-adjusted and bootstrapped statistics.
+4. Build calendar-time portfolios and estimate their abnormal returns with factor regressions.
+5. Weigh event-time against calendar-time evidence.
+
+**Key readings.** {cite:t}`BarberLyon1997`; {cite:t}`KothariWarner1997`; {cite:t}`LyonBarberTsai1999`; {cite:t}`Fama1998`; {cite:t}`MitchellStafford2000`; {cite:t}`LoughranRitter2000`; {cite:t}`BernardThomas1989`.
+
+#%% code
+import sys, pathlib, warnings
+ROOT = next(p for p in [pathlib.Path.cwd(), *pathlib.Path.cwd().parents] if (p / "eventstudy").is_dir())
+sys.path.insert(0, str(ROOT))
+warnings.filterwarnings("ignore", category=FutureWarning)
+
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+from scipy import stats
+import eventstudy as es
+from eventstudy import data, samples, plotting, longrun
+
+plotting.set_style()
+pd.options.display.float_format = "{:.4f}".format
+
+#%% md
+## 1. Why long horizons are different
+
+Under semi-strong efficiency, the short-window reaction is the full revaluation, and nothing systematic should follow. Long-horizon studies exist because the literature has repeatedly found patterns that look like delayed reactions: post-earnings-announcement drift {cite:p}`BernardThomas1989`, the long-run underperformance of firms that issue equity {cite:p}`Ritter1991,LoughranRitter1995`, and of acquirers. {cite:t}`Fama1998` argued that many of these findings are fragile: they depend on the benchmark, on whether returns are cumulated or compounded, and on the test, and apparent overreaction is about as common as underreaction.
+
+The core difficulty is the **bad-model problem**. A benchmark that misprices expected returns by 0.02% per day misprices them by about 1.2% over 60 days and 5% over a year, the same order as the effects researchers look for. Any characteristic of event firms that is correlated with expected returns (size, value, momentum, volatility) produces apparent abnormal performance if the benchmark ignores it {cite:p}`KothariWarner1997`.
+
+## 2. CAR versus BHAR
+
+For a holding period of $H$ days after the event,
+
+$$
+CAR_i(1, H) = \sum_{t=1}^H (R_{it} - R^b_{it}), \qquad
+BHAR_i(1, H) = \prod_{t=1}^H (1 + R_{it}) - \prod_{t=1}^H (1 + R^b_{it}),
+$$
+
+where $R^b_{it}$ is the benchmark return. The BHAR is the difference in wealth between buying the event firm and buying the benchmark, which is what an investor experiences {cite:p}`BarberLyon1997`. The CAR is the return of a strategy that rebalances daily to equal weights, which no buy-and-hold investor earns. The two differ by compounding terms that grow with the horizon and with volatility. {cite:t}`BarberLyon1997` show that BHARs measured against broad indices suffer from three biases:
+
+* **new-listing bias**: the index includes newly listed firms, which have tended to underperform, while the event firm was already listed;
+* **rebalancing bias**: an equally weighted index is rebalanced, the event firm is not;
+* **skewness bias**: individual BHARs are positively skewed (a stock can gain several hundred percent but lose at most 100%), so the cross-sectional $t$ test is biased.
+
+Matched control firms or characteristic portfolios (size and book-to-market) remove the first two {cite:p}`BarberLyon1997,DanielGrinblattTitmanWermers1997`; the skewness-adjusted $t$ of {cite:t}`LyonBarberTsai1999` and its bootstrapped version address the third.
+
+## 3. Post-earnings-announcement drift in the S&P 100
+
+We sort the announcements of each calendar quarter into quintiles of the earnings surprise percentile defined in Session 7 and follow each firm from day $+2$ to day $+61$ after the announcement, a holding period of 60 trading days (about one quarter). Starting at $+2$ excludes the announcement reaction itself.
+
+#%% code
+ev, _ = samples.earnings_sample("2016-01-01", "2025-12-31")
+ff = data.load_ff_factors()
+R = data.load_returns(ev["ticker"].unique())
+ev["quarter"] = pd.to_datetime(ev["event_date"]).dt.to_period("Q")
+ev["sue_rank"] = ev.groupby("quarter")["sue"].rank(pct=True)
+ev["quintile"] = pd.qcut(ev["sue_rank"], 5, labels=[1, 2, 3, 4, 5]).astype(int)
+H0, H1 = 2, 61
+
+bh = longrun.long_horizon_returns(ev, R, ff["mkt"], H0, H1)
+print(f"{len(bh)} events with a complete holding period; median days observed: {bh['n_days'].median():.0f}")
+bh.groupby("quintile")[["bhar", "car"]].agg(["mean", "median"]).mul(100).round(2)
+
+#%% md
+### 3.1 The benchmark matters
+
+The table above uses the CRSP value-weighted market as the benchmark. We now compare four benchmarks for the difference between the top and bottom quintiles and for each quintile:
+
+1. the S&P 500 **price** index, which omits dividends;
+2. the CRSP value-weighted **total** market return;
+3. the **market model**, with each firm's alpha and beta from its estimation window;
+4. the **Fama-French three-factor** expected return, with each firm's loadings from its estimation window and the intercept set to zero.
+
+Using estimated intercepts (benchmark 3) extrapolates a firm's past abnormal performance into the holding period, which is generally not what one wants; benchmark 4 sets the intercept to zero for that reason.
+
+#%% code
+spx = data.load_returns(["^GSPC"])["^GSPC"]
+mm = es.run_event_study(ev, R, ff, "market", (-260, -11), (-10, 10))
+f3 = es.run_event_study(ev, R, ff, "ff3", (-260, -11), (-10, 10))
+cal = ff.index
+pos = pd.Series(np.arange(len(cal)), index=cal)
+
+def bhar_model(row, kind):
+    p = pos[row["event_date"]]
+    idx = cal[p + H0:p + H1 + 1]
+    r = R[row["ticker"]].reindex(idx)
+    if kind == "market model":
+        e = row["alpha"] + row["beta"] * ff["mkt"].reindex(idx)
+    else:
+        e = ff["rf"].reindex(idx) + ff.loc[idx, ["mkt_rf", "smb", "hml"]] @ row[["mkt_rf", "smb", "hml"]].to_numpy(float)
+    ok = r.notna()
+    return np.prod(1 + r[ok]) - np.prod(1 + e[ok])
+
+out = {}
+b = longrun.long_horizon_returns(ev, R, spx, H0, H1).set_index(["ticker", "event_date"])
+out["S&P 500 price index"] = b["bhar"]
+out["CRSP total market"] = bh.set_index(["ticker", "event_date"])["bhar"]
+mme = mm["events"][pd.Series(mm["events"]["event_date"]).map(lambda d: pos[d] + H1 < len(cal)).to_numpy()]
+out["market model (alpha, beta)"] = pd.Series([bhar_model(r, "market model") for _, r in mme.iterrows()],
+                                               index=pd.MultiIndex.from_frame(mme[["ticker", "event_date"]]))
+f3e = f3["events"][pd.Series(f3["events"]["event_date"]).map(lambda d: pos[d] + H1 < len(cal)).to_numpy()]
+out["FF3 loadings, zero alpha"] = pd.Series([bhar_model(r, "ff3") for _, r in f3e.iterrows()],
+                                             index=pd.MultiIndex.from_frame(f3e[["ticker", "event_date"]]))
+B = pd.DataFrame(out).join(ev.set_index(["ticker", "event_date"])["quintile"]).dropna()
+tab = B.groupby("quintile").mean().T * 100
+tab["Q5 - Q1"] = tab[5] - tab[1]
+tab.round(2)
+
+#%% md
+The level of every quintile's mean BHAR depends heavily on the benchmark. Against the price index, all quintiles appear to outperform, partly by the dividend yield. Against the market model, the estimated alphas, which in this sample reflect the strong pre-event performance of firms that are today's index members, are projected forward and push four of the five quintiles into apparent underperformance. These level effects are benchmark artefacts.
+
+The **difference between the top and bottom quintiles** is the more robust quantity, but only up to a point. It is about 1.2 to 1.3 percentage points under the three market-based benchmarks, whose errors are similar for both groups. Under the three-factor benchmark it shrinks to about 0.2 points. The top-surprise firms load differently on the size and value factors from the bottom-surprise firms, and those factors had large realized returns over the holding periods (growth stocks outperformed value stocks for much of the sample). A benchmark that ignores those loadings attributes their factor returns to the surprise. This is the bad-model problem in its sharpest form: even a difference between two groups of events is biased when the groups differ in characteristics associated with returns.
+
+### 3.2 Testing mean BHARs
+
+#%% code
+x = B["CRSP total market"]
+rows = []
+for q in [1, 5]:
+    v = x[B["quintile"] == q].to_numpy()
+    t = v.mean() / (v.std(ddof=1) / np.sqrt(len(v)))
+    bs = longrun.bootstrap_skewness_adjusted(v, n_boot=2000, seed=1)
+    rows.append({"group": f"quintile {q}", "N": len(v), "mean BHAR (%)": 100 * v.mean(), "skewness": stats.skew(v),
+                 "conventional t": t, "skewness-adjusted t": longrun.skewness_adjusted_t(v),
+                 "bootstrap p (skew-adj.)": bs["p_value"]})
+# difference between quintiles: Welch t test
+v5, v1 = x[B["quintile"] == 5], x[B["quintile"] == 1]
+tw = stats.ttest_ind(v5, v1, equal_var=False)
+rows.append({"group": "Q5 - Q1 (Welch)", "N": len(v5) + len(v1), "mean BHAR (%)": 100 * (v5.mean() - v1.mean()),
+             "conventional t": tw.statistic, "bootstrap p (skew-adj.)": np.nan})
+pd.DataFrame(rows).set_index("group")
+
+#%% md
+BHARs over 60 days are positively skewed, and the skewness adjustment moves the statistic in the direction predicted by {cite:t}`LyonBarberTsai1999`. More important than any of these adjustments is a problem that none of them addresses: **overlapping holding periods**. Earnings seasons put hundreds of events in the same calendar weeks, so their 60-day windows overlap almost completely. Every one of these $t$ statistics treats the events as independent and therefore overstates precision {cite:p}`MitchellStafford2000`.
+
+## 4. Calendar-time portfolios
+
+The calendar-time approach {cite:p}`Jaffe1974,Mandelker1974,Fama1998,MitchellStafford2000` resolves the dependence problem by changing the unit of observation. Each trading day, form a portfolio of all firms that are within their holding period, here firms between day $+2$ and day $+61$ after a top-quintile (or bottom-quintile) announcement. Regress the daily portfolio return on factors:
+
+$$
+R_{pt} - R_{ft} = a_p + b_p\, \text{MKT}_t + s_p\, \text{SMB}_t + h_p\, \text{HML}_t + r_p\, \text{RMW}_t + c_p\, \text{CMA}_t + w_p\, \text{MOM}_t + e_{pt}.
+$$
+
+The intercept $a_p$ is the average daily abnormal return of the strategy. Correlation among the firms is now inside the portfolio's residual variance, and standard time-series inference (with autocorrelation-robust errors) applies. For the long-short portfolio, which is a zero-investment position, the dependent variable is the return difference itself.
+
+#%% code
+long = longrun.calendar_time_portfolio(ev[ev["quintile"] == 5], R, H0, H1, ff.index, min_firms=10)
+short = longrun.calendar_time_portfolio(ev[ev["quintile"] == 1], R, H0, H1, ff.index, min_firms=10)
+cols = ["mkt_rf", "smb", "hml", "rmw", "cma", "mom"]
+fits = {
+    "top quintile": longrun.factor_regression(long["ret"] - ff["rf"].reindex(long.index), ff, cols),
+    "bottom quintile": longrun.factor_regression(short["ret"] - ff["rf"].reindex(short.index), ff, cols),
+    "long-short": longrun.factor_regression((long["ret"] - short["ret"]).dropna(), ff, cols),
+    "long-short, CAPM": longrun.factor_regression((long["ret"] - short["ret"]).dropna(), ff, ["mkt_rf"]),
+}
+tab = pd.DataFrame({k: {"alpha (bp per day)": 1e4 * m.params["const"], "t (HAC)": m.tvalues["const"],
+                        "alpha x 60 days (%)": 100 * 60 * m.params["const"], "days": int(m.nobs),
+                        "R2": m.rsquared} for k, m in fits.items()}).T
+print(f"firms per day: top {long['n_firms'].median():.0f}, bottom {short['n_firms'].median():.0f} (medians)")
+tab.round(3)
+
+#%% code
+ls = (long["ret"] - short["ret"]).dropna()
+fig, ax = plt.subplots(figsize=(10, 3.6))
+ax.plot((1 + ls).cumprod(), color=plotting.BLUE, label="top minus bottom surprise quintile, days +2 to +61")
+ax.set(title="Cumulative return of the calendar-time long-short portfolio", ylabel="growth of 1")
+ax.axhline(1, color="0.5", lw=0.8)
+ax.legend(); plt.show()
+
+#%% md
+The calendar-time alpha of the long-short portfolio is the cleanest test of drift in this sample. Its standard error accounts for the co-movement of the firms held on each day, and the factor model absorbs the exposure of the portfolio to size, value, profitability, investment and momentum, which the event-time benchmarks ignore. The estimate is about 1.6 basis points per day, roughly 1% over 60 days, with a HAC $t$ statistic of about 1.4: positive, of a plausible magnitude, and not statistically significant. If drift existed but was concentrated in a few days after the announcement, the calendar-time method would dilute it, because the portfolio holds firms at all stages of their holding period; this is its main weakness {cite:p}`LoughranRitter2000`.
+
+The top-quintile portfolio alone has a significant positive alpha. Read the next section before interpreting it.
+
+## 5. Interpreting the evidence
+
+Put the event-time and calendar-time results side by side. In event time, the difference between top and bottom quintiles is about 1.3 percentage points with a Welch $t$ just below 2, a statistic that ignores the overlap of holding periods; with a three-factor benchmark the difference almost disappears. In calendar time, with a six-factor model and dependence-robust inference, the long-short alpha is about 1% per quarter and insignificant. The honest summary is weak evidence of drift, sensitive to the benchmark. Two further points matter more than any single number.
+
+1. **Survivorship.** The sample consists of firms that are in the S&P 100 today. Their returns over 2016 to 2025 were, by construction, high. This biases the *levels* of long-run abnormal returns upward against market benchmarks, and it biases the market-model alphas estimated before each event. The long-short difference is less affected but not immune.
+2. **Large firms.** Drift has been documented mostly among small, less followed firms, and it has weakened over time. A sample of the largest US firms in the 2010s and 2020s is a demanding place to look for it.
+
+A finding of no drift here is consistent with prices of the largest firms incorporating earnings news quickly; it does not overturn evidence from broader samples and earlier periods.
+
+## 6. Recommendations
+
+1. Report BHARs for economic magnitude and calendar-time alphas for inference.
+2. Prefer benchmarks that match the event firms on characteristics related to expected returns (size, book-to-market, momentum), or include those factors in the calendar-time regression.
+3. Do not project pre-event alphas into the holding period.
+4. Use the skewness-adjusted or bootstrapped tests for mean BHARs, and remember that they do not fix cross-sectional dependence.
+5. Construct the sample from a point-in-time universe with delisting returns, especially for horizons of a year or more.
+6. Be sceptical of results that hold for one benchmark and one method only {cite:p}`Fama1998`.
+
+## Exercises
+
+:::{exercise} Horizon
+:label: ex-8-1
+Repeat the calendar-time regression for holding periods $[+2, +21]$ and $[+2, +121]$. How do the alpha per day and its $t$ statistic change? Explain why longer holding periods do not necessarily increase power.
+:::
+
+:::{solution} ex-8-1
+:class: dropdown
+```python
+for h in [21, 121]:
+    lg = longrun.calendar_time_portfolio(ev[ev["quintile"] == 5], R, 2, h, ff.index, min_firms=10)
+    sh = longrun.calendar_time_portfolio(ev[ev["quintile"] == 1], R, 2, h, ff.index, min_firms=10)
+    m = longrun.factor_regression((lg["ret"] - sh["ret"]).dropna(), ff, cols)
+    print(h, 1e4 * m.params["const"], m.tvalues["const"])
+```
+If drift is concentrated early, adding later days dilutes the daily alpha; longer windows also hold more firms per day, which reduces portfolio noise. The two effects pull power in opposite directions.
+:::
+
+:::{exercise} CAR versus BHAR
+:label: ex-8-2
+For the top quintile, compute the mean CAR and the mean BHAR over $[+2, +61]$ and over $[+2, +250]$ (restrict to events with complete data). Explain the difference using the compounding terms.
+:::
+
+:::{solution} ex-8-2
+:class: dropdown
+```python
+for h in [61, 250]:
+    b = longrun.long_horizon_returns(ev[ev["quintile"] == 5], R, ff["mkt"], 2, h)
+    print(h, 100 * b["car"].mean(), 100 * b["bhar"].mean(), stats.skew(b["bhar"]))
+```
+Over long horizons the BHAR of a volatile stock includes compounding of its own returns, and the distribution of BHARs becomes strongly right-skewed; the mean BHAR and mean CAR diverge, and their difference grows with the horizon and with volatility.
+:::
+
+:::{exercise} Value-weighted calendar-time portfolios
+:label: ex-8-3
+Modify `calendar_time_portfolio` to weight firms by their market value before the event (`log_mcap`). Compare the long-short alpha with the equal-weighted version. What does the comparison suggest about where drift, if any, is concentrated?
+:::
+
+:::{solution} ex-8-3
+:class: dropdown
+Weight each firm held on a given day by $\exp(\text{log\_mcap})$ measured before its event and normalize the weights each day. If the value-weighted alpha is smaller than the equal-weighted one, any drift is concentrated among the smaller firms of the sample, consistent with slower diffusion of information about less followed firms.
+:::
